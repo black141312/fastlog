@@ -41,6 +41,48 @@ typical minute), not a statistical model; pattern grouping is regex masking, so 
 in words (not numbers) stay separate; grouping *all* 11 M lines of a range takes ~2.5 s, so keep
 `log_patterns` to filtered searches or short ranges; trace context needs logs that share a trace id.
 
+## Log search
+
+The Search tab is the everyday "look through the logs" screen: type words, `"exact phrases"`,
+`field=value`, `NOT …`; get the newest matching lines with the terms highlighted, a timeline of hits
+by level (click a bar to zoom into that time), counts by level / service / host (click one to
+filter), "Load older" paging, and a click on any line for its fields and the ±30 s around it on the
+same host. Links are shareable.
+
+![Search](docs/screenshot-search.png)
+
+Lines appear first and the timeline and filter counts load alongside. Measured on a year of data
+(300 M rows, 730 parts; `bench_search.py`, warm, median of 3):
+
+| Search | Range | Hits | First 100 lines | Timeline + filters | Next page |
+|---|---|---:|---:|---:|---:|
+| everything | 1 year | 300 M | 20 ms | 74 ms | 22 ms |
+| `timeout` | 24 h | 3 785 | 37 ms | 16 ms | 47 ms |
+| `timeout` | 1 year | 1.35 M | 39 ms | 546 ms | 34 ms |
+| `deadlock kafka` | 30 d | 22 270 | 51 ms | 65 ms | 48 ms |
+| `"connection refused to redis"` | 1 year | 270 k | 46 ms | **1 252 ms** | 46 ms |
+| `timeout service=payments NOT redis` | 1 year | 82 836 | 37 ms | 219 ms | 49 ms |
+| `level=ERROR service=payments` | 1 year | 415 k | 21 ms | 167 ms | 8 ms |
+| `48213` (rare id) | 1 year | 8 664 | 114 ms | 546 ms | 125 ms |
+| `user=42` (search-time field) | 1 year | 5 442 | 130 ms | **2 309 ms** | 149 ms |
+| `zzznotthere` (no match) | 1 year | 0 | **1 024 ms** | 162 ms | - |
+
+Across all 50 combinations (10 searches × 1 h, 24 h, 7 d, 30 d, 1 year), first lines take 14–156 ms
+except the no-match search over a full year (1.0 s), and for ranges up to 30 days the timeline and
+filters take 9–210 ms. How it stays fast:
+
+- **Newest-first window scan** — lines are looked for in the most recent 15 minutes, then 1 h, 6 h,
+  1 d, 7 d, 30 d, then the rest, stopping as soon as a page is full. A common term over a year reads
+  only the newest slice (hence ~40 ms); only a term that matches nothing has to cover the whole range.
+- **Text index** for words and phrases; **rollup tables** for the timeline and counts when the search
+  is only filters (service, level, host, status).
+- **One scan** computes the timeline and all three filter counts for text searches.
+
+What is over a second: counting every hit across a full year for a phrase (1.3 s) or a field
+extracted from the message at search time (2.3 s), and proving a term appears nowhere in a year
+(1.0 s). The lines themselves are still on screen in ~50–130 ms in the first two cases.
+`ui_test_search.js` clicks through the tab in a headless browser (11 checks).
+
 ## Ask in plain English
 
 Nobody has to learn SPL or SQL to get started: type a question in the "Ask" box (or call the
@@ -164,7 +206,7 @@ ClickHouse is also what most of the newer observability stacks are built on (Sig
                 │ HTTP JSON                                     │ MCP (HTTP, /mcp)
                 ▼                                               ▼
    Web UI  (web/index.html)                        Claude / any MCP client
-   Ask box, query box → graph or table,            diagnose · find_errors · log_patterns ·
+   Search tab, Ask box, query box → graph,            diagnose · find_errors · log_patterns ·
    time range picker, save view, share link        log_context · ask_logs · timeseries ·
                                                    search_logs · splunk_search · query_logs ·
                                                    saved views
@@ -411,7 +453,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator
-- `bench.py` — latency benchmark; `bench_dashboard.py` — 10 graphs over long ranges; `bench_old.py` — old 1-hour windows; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
+- `bench.py` — latency benchmark; `bench_search.py` — log search; `bench_dashboard.py` — 10 graphs over long ranges; `bench_old.py` — old 1-hour windows; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
 - `test_real_logs.py`, `load_hdfs.py` — real-log checks (datasets from loghub, not included)
 - `web/index.html` — dependency-free UI (SVG charts)
 

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from chdb import session
 
-from spl import SplError, compile_spl, is_spl
+from spl import Compiler, SplError, compile_spl, is_spl
 
 HERE = Path(__file__).parent
 DATA_DIR = Path(os.environ.get("FASTLOGS_DATA", HERE / "data"))
@@ -241,7 +241,9 @@ class Engine:
         return out, {"from_ms": f, "to_ms": t, "interval_s": step}
 
     def query(self, sql: str, time_from="now-1h", time_to="now", limit: int = 5000,
-              max_seconds: float = 5.0) -> dict:
+              max_seconds: float = 5.0, trusted: bool = False) -> dict:
+        """trusted=True is for SQL this module built itself (user text only inside quoted literals):
+        it skips the keyword guard, which would otherwise reject a search for words like "format"."""
         t0 = time.perf_counter()
         sql = sql.strip().rstrip(";").strip()
         lang = "spl" if is_spl(sql) else "sql"
@@ -258,9 +260,9 @@ class Engine:
             except SplError as e:
                 raise QueryError(f"SPL: {e}") from None
             sql = c["sql"]
-        elif ";" in sql:
+        elif not trusted and ";" in sql:
             raise QueryError("one statement only")
-        elif _FORBIDDEN_KW.search(sql) or _FORBIDDEN_FN.search(sql):
+        elif not trusted and (_FORBIDDEN_KW.search(sql) or _FORBIDDEN_FN.search(sql)):
             raise QueryError("FORMAT / SETTINGS / external table functions are not allowed")
         if "$__timeFilter(" not in sql:
             raise QueryError(
@@ -402,13 +404,13 @@ class Engine:
                 raise QueryError("bad trace_id")
             sql = f"SELECT {cols} FROM logs WHERE $__timeFilter(ts) AND trace_id = {q(trace_id)} ORDER BY ts LIMIT {limit}"
             c = parse_time(at) if at else int(time.time() * 1000)
-            return self.query(sql, c - 86_400_000, c + 3_600_000, limit=limit)
+            return self.query(sql, c - 86_400_000, c + 3_600_000, limit=limit, trusted=True)
         if not at or not (host or service):
             raise QueryError("give `at` (a timestamp) plus `host` or `service`, or a `trace_id`")
         c = parse_time(at)
         cond = " AND ".join(f"{k} = {q(v)}" for k, v in (("host", host), ("service", service)) if v)
         sql = f"SELECT {cols} FROM logs WHERE $__timeFilter(ts) AND {cond} ORDER BY ts LIMIT {limit}"
-        return self.query(sql, c - int(before_s) * 1000, c + int(after_s) * 1000 + 1, limit=limit)
+        return self.query(sql, c - int(before_s) * 1000, c + int(after_s) * 1000 + 1, limit=limit, trusted=True)
 
     def diagnose(self, time_from="now-1h", time_to="now", service: str = "") -> dict:
         """What is failing, since when, and what the failures look like - in one call."""
@@ -488,6 +490,100 @@ class Engine:
                            "find_errors(service=..., time_from=<spike_from>, time_to=<spike_to>) for every pattern",
                            "timeseries(metric='error_rate_pct', group_by='service') for the chart"],
         }
+
+    # ---- log search (the Search tab): newest lines + hit timeline + facets ----
+    SEARCH_WINDOWS = [900, 3600, 6 * 3600, 86400, 7 * 86400, 30 * 86400]   # seconds, newest first
+
+    def search(self, text: str = "", time_from="now-1h", time_to="now", limit: int = 100, before: dict | None = None,
+               parts=("lines", "histogram", "facets")) -> dict:
+        """Plain log search. `text` uses search syntax only (words, "phrases", field=value, AND/OR/NOT).
+
+        lines      newest-first, found by scanning backwards in growing time windows so a common term
+                   over a long range returns after reading only the most recent data; `before`
+                   ({"ts", "trace_id"} of the last line shown) pages to older results
+        histogram  hits per time bucket by level     facets  top services / levels / hosts
+        """
+        text = (text or "").strip()
+        if "|" in text or "[" in text:
+            raise QueryError("Search takes search terms only (words, \"phrases\", field=value, AND/OR/NOT). "
+                             "Use the Query tab for pipelines.")
+        c = Compiler()
+        try:
+            c.c_search(re.sub(r"(?i)^search\b", "", text), first=True)
+        except SplError as e:
+            raise QueryError(f"search: {e}") from None
+        f, t = parse_time(c.time_from or time_from), parse_time(c.time_to or time_to)
+        if t <= f:
+            raise QueryError("time range is empty: 'to' must be after 'from'")
+        cond = " AND ".join(w for w in c.base_where if w != "1") or "1"
+        limit = max(1, min(int(limit), 1000))
+        out: dict = {"range": {"from_ms": f, "to_ms": t}, "timings_ms": {}}
+
+        if "lines" in parts:
+            t0 = time.perf_counter()
+            page = ""
+            hi = t
+            if before:
+                if not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d{1,3})?", str(before.get("ts", ""))):
+                    raise QueryError("bad paging cursor")
+                page = f" AND (ts, trace_id) < (toDateTime64({q(before['ts'])}, 3, 'UTC'), {q(before.get('trace_id', ''))})"
+                hi = min(t, parse_time(before["ts"].replace(" ", "T") + "Z") + 1)
+            sql = ("SELECT ts, service, level, host, status, duration_ms, trace_id, message FROM logs\n"
+                   f"WHERE $__timeFilter(ts) AND ({cond}){page}\nORDER BY ts DESC, trace_id DESC LIMIT ")
+            rows, cols, scanned, windows = [], [], 0, 0
+            for size in self.SEARCH_WINDOWS + [None]:
+                lo = f if size is None else max(f, hi - size * 1000)
+                if hi <= lo:
+                    break
+                r = self.query(sql + str(limit + 1 - len(rows)), lo, hi, limit=limit + 1, trusted=True)
+                cols, windows, scanned = r["columns"], windows + 1, scanned + r["stats"]["rows_read"]
+                rows += r["rows"]
+                hi = lo
+                if len(rows) > limit or lo <= f:
+                    break
+            out["lines"] = {"columns": [x["name"] for x in cols], "rows": rows[:limit], "has_more": len(rows) > limit,
+                            "windows_scanned": windows, "rows_scanned": scanned}
+            out["timings_ms"]["lines"] = round((time.perf_counter() - t0) * 1000, 1)
+
+        want_h, want_f = "histogram" in parts, "facets" in parts
+        if (want_h or want_f) and c.base_uses <= {"service", "level", "host", "status"} and not c.extras:
+            # Filters on rollup dimensions only: timeline and facets come from the rollup tables.
+            if want_h:
+                t0 = time.perf_counter()
+                r = self.query(f"{text} | timechart count by level", f, t)
+                out["histogram"] = {"rows": r["rows"], "interval_s": r["range"]["interval_s"]}
+                out["timings_ms"]["histogram"] = round((time.perf_counter() - t0) * 1000, 1)
+            if want_f:
+                t0 = time.perf_counter()
+                out["facets"] = {fld: self.query(f"{text} | stats count by {fld} | sort -count | head 12", f, t)["rows"]
+                                 for fld in ("level", "service", "host")}
+                out["timings_ms"]["facets"] = round((time.perf_counter() - t0) * 1000, 1)
+        elif want_h or want_f:
+            # Text or search-time-field search: one scan of the matching rows feeds timeline and all facets.
+            t0 = time.perf_counter()
+            r = self.query(
+                "SELECT toStartOfInterval(ts, INTERVAL $__interval second) AS t, level, service, host, count() AS c, "
+                "grouping(service) AS gs, grouping(host) AS gh FROM logs\n"
+                f"WHERE $__timeFilter(ts) AND ({cond})\n"
+                "GROUP BY GROUPING SETS ((t, level), (service), (host)) ORDER BY t, level", f, t, limit=50000, trusted=True)
+            hist, by_level, by_service, by_host = [], {}, [], []
+            for tt, lvl, svc, host, n, gs, gh in r["rows"]:
+                if gs == 0:
+                    by_service.append([svc, n])
+                elif gh == 0:
+                    by_host.append([host, n])
+                else:
+                    hist.append([tt, lvl, n])
+                    by_level[lvl] = by_level.get(lvl, 0) + n
+            top = lambda rows: sorted(rows, key=lambda x: -x[1])[:12]
+            out["histogram"] = {"rows": hist, "interval_s": r["range"]["interval_s"]}
+            out["facets"] = {"level": top([[k, v] for k, v in by_level.items()]), "service": top(by_service), "host": top(by_host)}
+            ms = round((time.perf_counter() - t0) * 1000, 1)
+            out["timings_ms"]["histogram"] = out["timings_ms"]["facets"] = ms
+            out["timings_ms"]["histogram_and_facets_one_scan"] = ms
+        if "facets" in out:
+            out["total"] = sum(n for _, n in out["facets"]["level"])
+        return out
 
     # ---- plain-English questions ----
     def names(self) -> tuple[list[str], list[str]]:

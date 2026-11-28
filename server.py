@@ -97,7 +97,7 @@ def search_logs(text: str = "", service: str = "", level: str = "", time_from: s
     """Newest-first log lines in a time range. `text` words are ANDed whole-token matches
     (case-sensitive) served by the full-text index; service/level are exact filters."""
     sql = eng.search_sql(text, service, level, limit)
-    return _compact(eng.query(sql, time_from, time_to), sql, time_from, time_to, limit, "table")
+    return _compact(eng.query(sql, time_from, time_to, trusted=True), sql, time_from, time_to, limit, "table")
 
 
 @tool
@@ -206,6 +206,20 @@ async def api_query(req: Request):
     b = await req.json()
     return await _call(eng.query, b.get("sql", ""), b.get("from", "now-1h"), b.get("to", "now"),
                        int(b.get("limit", 5000)))
+
+
+@mcp.custom_route("/api/search", methods=["POST"])
+async def api_search(req: Request):
+    b = await req.json()
+    return await _call(eng.search, b.get("q", ""), b.get("from", "now-1h"), b.get("to", "now"),
+                       int(b.get("limit", 100)), b.get("before"), tuple(b.get("parts") or ("lines", "histogram", "facets")))
+
+
+@mcp.custom_route("/api/context", methods=["POST"])
+async def api_context(req: Request):
+    b = await req.json()
+    return await _call(eng.context, b.get("at", ""), b.get("host", ""), b.get("service", ""), b.get("trace_id", ""),
+                       int(b.get("before_s", 30)), int(b.get("after_s", 30)), int(b.get("limit", 200)))
 
 
 @mcp.custom_route("/api/ask", methods=["POST"])

@@ -47,6 +47,30 @@ textarea { width: 100%; min-height: 128px; font: 13px/1.5 ui-monospace, SFMono-R
 button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font: inherit; font-weight: 600; }
 button.ghost { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font: inherit; }
 .spacer { flex: 1; }
+.tabs { display: flex; gap: 4px; margin: -2px 0 12px; border-bottom: 1px solid var(--border); }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text2); padding: 6px 14px 8px; cursor: pointer; font: inherit; font-weight: 600; margin-bottom: -1px; }
+.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+:root { --lv-error: #dc3c3d; --lv-warn: #fbb315; --lv-info: var(--s1); --lv-debug: #9c9c9c; --hl: #ffe9a8; }
+@media (prefers-color-scheme: dark) { :root { --hl: #6b5200; } }
+.sbar { display: flex; gap: 8px; }
+.sbar input { flex: 1; min-width: 0; padding: 9px 10px; font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+#sHist { position: relative; margin-top: 10px; } #sHist svg { display: block; width: 100%; height: auto; cursor: zoom-in; }
+#sHist text { fill: var(--text2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.facets { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; font-size: 12px; }
+.facets .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; } .facets .name { color: var(--text2); width: 52px; }
+.chip { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 999px; padding: 2px 9px; cursor: pointer; font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; }
+.chip:hover { border-color: var(--accent); } .chip b { color: var(--text2); font-weight: 500; margin-left: 5px; }
+.lines { margin-top: 10px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.ln { display: grid; grid-template-columns: 168px 52px 110px minmax(0, 1fr); gap: 10px; padding: 4px 10px; border-bottom: 1px solid var(--grid); cursor: pointer; }
+.ln:hover { background: var(--bg); } .ln.anchor { background: var(--bg); font-weight: 600; }
+.ln .t { color: var(--text2); white-space: nowrap; } .ln .m { overflow-wrap: anywhere; } .ln .s { color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lv { font-weight: 700; font-size: 11px; } .lv::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 5px; background: var(--c); }
+.lv.ERROR, .lv.FATAL, .lv.CRITICAL { --c: var(--lv-error); } .lv.WARN { --c: var(--lv-warn); } .lv.INFO { --c: var(--lv-info); } .lv.DEBUG { --c: var(--lv-debug); }
+mark { background: var(--hl); color: inherit; border-radius: 2px; padding: 0 1px; }
+.detail { padding: 8px 10px 10px; background: var(--bg); border-bottom: 1px solid var(--grid); cursor: default; }
+.detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 14px; margin: 0 0 8px; } .detail dt { color: var(--text2); } .detail dd { margin: 0; overflow-wrap: anywhere; }
+.detail .ctx { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); margin-top: 8px; max-height: 320px; overflow: auto; }
+@media (max-width: 800px) { .ln { grid-template-columns: 1fr; gap: 0; } }
 .ask input { flex: 1; min-width: 200px; padding: 9px 10px; }
 #askNote { margin: -4px 0 8px; min-height: 0; }
 .stats { display: flex; gap: 18px; flex-wrap: wrap; color: var(--text2); font-size: 12px; margin: 10px 0 2px; font-variant-numeric: tabular-nums; }
@@ -86,19 +110,35 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
     <ul class="views" id="views"></ul>
   </aside>
   <main class="card">
+    <div class="tabs" role="tablist">
+      <button id="tabSearch" role="tab">Search</button><button id="tabQuery" role="tab" class="on">Query</button>
+    </div>
     <div class="bar">
       <div class="seg" id="presets"></div>
       <input class="t" id="from" value="now-1h" aria-label="from" title="from: now-15m, now-7d, ISO-8601 or epoch">
       <span>→</span>
       <input class="t" id="to" value="now" aria-label="to" title="to">
-      <select id="chartType" aria-label="chart type">
+      <select id="chartType" class="qonly" aria-label="chart type">
         <option value="auto">auto chart</option><option value="line">line</option>
         <option value="bar">bar</option><option value="table">table only</option>
       </select>
-      <span class="spacer"></span>
-      <input id="viewName" placeholder="view name" style="width:170px" aria-label="view name">
-      <button class="ghost" id="save">Save view</button>
+      <span class="spacer qonly"></span>
+      <input id="viewName" class="qonly" placeholder="view name" style="width:170px" aria-label="view name">
+      <button class="ghost qonly" id="save">Save view</button>
     </div>
+    <div id="searchView" hidden>
+      <div class="sbar">
+        <input id="q" spellcheck="false" placeholder='Search logs — words, "exact phrases", field=value, NOT …   e.g.  timeout service=payments NOT redis' aria-label="Search logs">
+        <button class="primary" id="qBtn">Search</button>
+      </div>
+      <div class="stats" id="sStats"></div>
+      <div class="err" id="sErr"></div>
+      <div id="sHist"></div>
+      <div class="facets" id="sFacets"></div>
+      <div class="lines" id="sLines" hidden></div>
+      <div class="bar" style="margin:10px 0 0"><button class="ghost" id="sMore" hidden>Load older</button><span class="note" id="sNote"></span></div>
+    </div>
+    <div id="queryView">
     <div class="bar ask">
       <input id="ask" placeholder="Ask in plain English — e.g. “which services had the most errors in the last 6 hours”" aria-label="Ask a question in plain English">
       <button class="primary" id="askBtn">Ask</button>
@@ -117,6 +157,7 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
     <div class="tablewrap" id="tablewrap" hidden><table id="table"></table></div>
     <details id="gen" hidden><summary>Generated SQL (from SPL)</summary><pre id="gensql"></pre></details>
     <details><summary>Schema, SPL commands &amp; macros</summary><pre id="schema"></pre></details>
+    </div>
   </main>
 </div>
 <script>
@@ -263,7 +304,101 @@ $('views').addEventListener('click', async e => {
   if (e.target.dataset.d) { const v = views[e.target.dataset.d];
     if (confirm(`Delete view "${v.name}"?`)) { await api('/api/views/' + encodeURIComponent(v.name), { method: 'DELETE' }); refreshViews(); } }
 });
-PRESETS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { setRange('now-' + p, 'now'); run(); }; $('presets').appendChild(b); });
+// ---------------------------------------------------------------- Search tab
+let mode = 'query', sRows = [], sSeq = 0;
+const go = () => mode === 'search' ? doSearch() : run();
+const LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR'], LVC = { DEBUG: 'var(--lv-debug)', INFO: 'var(--lv-info)', WARN: 'var(--lv-warn)', ERROR: 'var(--lv-error)' };
+const isoUtc = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+function setMode(m) {
+  mode = m; $('searchView').hidden = m !== 'search'; $('queryView').hidden = m !== 'query';
+  $('tabSearch').classList.toggle('on', m === 'search'); $('tabQuery').classList.toggle('on', m === 'query');
+  document.querySelectorAll('.qonly').forEach(e => e.hidden = m !== 'query');
+}
+function searchTerms(q) {
+  const out = [];
+  q.replace(/"([^"]+)"/g, (m, p) => { out.push(p); return ' '; }).split(/\s+/).forEach(w => {
+    if (w && !/[=<>]/.test(w) && !/^(AND|OR|NOT|IN)$/i.test(w)) out.push(w.replace(/[()*,]/g, '')); });
+  return out.filter(x => x.length > 1);
+}
+function highlight(msg, terms) {
+  let h = esc(msg); if (!terms.length) return h;
+  const rx = new RegExp('(' + terms.map(t => esc(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
+  return h.replace(rx, '<mark>$1</mark>');
+}
+function lineHtml(r, terms, cls) {
+  return `<div class="ln ${cls || ''}"><span class="t">${esc(r[0])}</span><span class="lv ${esc(r[2])}">${esc(r[2])}</span><span class="s" title="${esc(r[3])}">${esc(r[1])}</span><span class="m">${highlight(r[7], terms)}</span></div>`;
+}
+function drawHist(h, range) {
+  const step = h.interval_s * 1000, x0 = Math.floor(range.from_ms / step) * step, x1 = range.to_ms, n = Math.max(1, Math.ceil((x1 - x0) / step));
+  const buckets = new Map(); for (const [t, lvl, c] of h.rows) { const k = parseT(t); if (!buckets.has(k)) buckets.set(k, {}); buckets.get(k)[lvl] = c; }
+  const tot = b => Object.values(b).reduce((a, v) => a + v, 0), ymax = niceMax(Math.max(0, ...[...buckets.values()].map(tot)));
+  const W = 1000, H = 150, L = 52, R = 8, T = 8, B = 22, bw = (W - L - R) / n, gap = bw > 4 ? 1 : 0, long = x1 - x0 > 86400e3;
+  let g = '';
+  for (let i = 0; i <= 2; i++) { const v = ymax * i / 2, y = T + (1 - i / 2) * (H - T - B); g += `<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="var(--grid)"/><text x="${L-8}" y="${y+4}" text-anchor="end">${fmtN(v)}</text>`; }
+  for (let i = 0; i <= 6; i++) { const t = x0 + (x1 - x0) * i / 6; g += `<text x="${L + (W-L-R) * i / 6}" y="${H-6}" text-anchor="${i === 0 ? 'start' : i === 6 ? 'end' : 'middle'}">${fmtT(t, long)}</text>`; }
+  for (const [k, b] of buckets) { let y = H - B; const x = L + (k - x0) / step * bw;
+    for (const lvl of [...LEVELS, ...Object.keys(b).filter(l => !LEVELS.includes(l))]) { if (!b[lvl]) continue; const hh = b[lvl] / ymax * (H - T - B);
+      y -= hh; g += `<rect x="${(x + gap / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(0.6, bw - gap).toFixed(1)}" height="${hh.toFixed(1)}" fill="${LVC[lvl] || 'var(--s7)'}"/>`; } }
+  const present = LEVELS.filter(l => [...buckets.values()].some(b => b[l]));
+  $('sHist').innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="matching log lines over time by level (UTC); click a bar to zoom in">${g}<rect id="sHit" x="${L}" y="${T}" width="${W-L-R}" height="${H-T-B}" fill="transparent"/></svg>` +
+    `<div class="legend">${present.map(l => `<span><i style="background:${LVC[l]}"></i>${l}</span>`).join('')}<span class="note">click a bar to zoom into that time</span></div><div class="tip" id="sTip"></div>`;
+  const svg = $('sHist').querySelector('svg'), tip = $('sTip');
+  const at = e => { const box = svg.getBoundingClientRect(); return x0 + Math.floor(((e.clientX - box.left) * W / box.width - L) / bw) * step; };
+  svg.querySelector('#sHit').addEventListener('mousemove', e => { const k = at(e), b = buckets.get(k) || {}, box = svg.getBoundingClientRect();
+    tip.innerHTML = `<div class="h">${fmtT(k, true)} UTC · ${h.interval_s >= 3600 ? h.interval_s / 3600 + 'h' : h.interval_s >= 60 ? h.interval_s / 60 + 'm' : h.interval_s + 's'} bucket</div>` +
+      (LEVELS.filter(l => b[l]).reverse().map(l => `<div class="r"><i style="background:${LVC[l]}"></i>${l}<b>${fmtN(b[l])}</b></div>`).join('') || '<div class="r">no matches</div>');
+    tip.style.display = 'block'; const px = e.clientX - box.left; tip.style.left = (px + 14 + tip.offsetWidth > box.width ? px - tip.offsetWidth - 14 : px + 14) + 'px'; tip.style.top = '4px'; });
+  svg.addEventListener('mouseleave', () => tip.style.display = 'none');
+  svg.querySelector('#sHit').addEventListener('click', e => { const k = at(e); setRange(isoUtc(Math.max(k, range.from_ms)), isoUtc(Math.min(k + step, range.to_ms))); doSearch(); });
+}
+function drawFacets(f) {
+  $('sFacets').innerHTML = ['level', 'service', 'host'].map(name => f[name].length ? `<div class="row"><span class="name">${name}</span>` +
+    f[name].map(([v, c]) => `<button class="chip" data-f="${name}" data-v="${esc(v)}" title="Add ${name}=${esc(v)} to the search">${esc(v)}<b>${fmtN(c)}</b></button>`).join('') + '</div>' : '').join('');
+}
+async function doSearch(older) {
+  const seq = ++sSeq, q = $('q').value.trim(), body = { q, from: $('from').value, to: $('to').value, limit: 100 }, terms = searchTerms(q), t0 = performance.now();
+  $('sErr').textContent = ''; $('sNote').textContent = older ? 'Loading…' : '';
+  if (!older) { sRows = []; $('sStats').innerHTML = '<span>Searching…</span>';
+    history.replaceState(null, '', '#s=' + btoa(unescape(encodeURIComponent(JSON.stringify({ q, from: body.from, to: body.to })))).replace(/\+/g, '-').replace(/\//g, '_'));
+    api('/api/search', { body: { ...body, parts: ['histogram', 'facets'] } }).then(r => { if (seq !== sSeq) return;
+      drawHist(r.histogram, r.range); drawFacets(r.facets);
+      $('sStats').dataset.total = `<span><b>${r.total.toLocaleString()}</b>matching lines</span>`; $('sStats').dataset.agg = `<span><b>${r.timings_ms.histogram.toFixed(0)} ms</b>timeline + filters</span>`; paintStats();
+    }).catch(e => { if (seq === sSeq) $('sErr').textContent = e.message; });
+  }
+  try {
+    const last = sRows[sRows.length - 1];
+    const r = await api('/api/search', { body: { ...body, parts: ['lines'], before: older && last ? { ts: last[0], trace_id: last[6] } : null } });
+    if (seq !== sSeq) return;
+    sRows = sRows.concat(r.lines.rows);
+    $('sLines').hidden = !sRows.length; $('sLines').innerHTML = sRows.map((row, i) => lineHtml(row, terms).replace('<div class="ln ', `<div data-i="${i}" class="ln `)).join('');
+    $('sMore').hidden = !r.lines.has_more; $('sNote').textContent = sRows.length ? `${sRows.length.toLocaleString()} newest lines shown` : 'No matching lines in this time range.';
+    if (!older) { $('sStats').dataset.lines = `<span><b>${r.timings_ms.lines.toFixed(0)} ms</b>first ${r.lines.rows.length} lines</span><span><b>${(performance.now() - t0).toFixed(0)} ms</b>round trip</span><span><b>${fmtN(r.lines.rows_scanned)}</b>rows scanned</span>`; paintStats(); }
+  } catch (e) { if (seq === sSeq) { $('sErr').textContent = e.message; $('sStats').innerHTML = ''; } }
+}
+function paintStats() { const d = $('sStats').dataset; $('sStats').innerHTML = (d.total || '') + (d.lines || '') + (d.agg || ''); }
+$('qBtn').onclick = () => { delete $('sStats').dataset.total; delete $('sStats').dataset.lines; delete $('sStats').dataset.agg; doSearch(); };
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter') $('qBtn').onclick(); });
+$('sMore').onclick = () => doSearch(true);
+$('sFacets').addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return;
+  const v = b.dataset.v, term = `${b.dataset.f}=${/^[\w.\-]+$/.test(v) ? v : '"' + v + '"'}`; if (!$('q').value.includes(term)) $('q').value = ($('q').value + ' ' + term).trim(); $('qBtn').onclick(); });
+$('sLines').addEventListener('click', async e => {
+  if (e.target.closest('.detail')) { const btn = e.target.closest('button[data-ctx]'); if (!btn) return;
+    const r = sRows[btn.dataset.ctx], box = btn.closest('.detail').querySelector('.ctx'); box.hidden = false; box.textContent = 'Loading…';
+    try { const c = await api('/api/context', { body: { at: r[0], host: r[3], before_s: 30, after_s: 30 } });
+      box.innerHTML = c.rows.map(x => lineHtml(x, [], x[0] === r[0] && x[6] === r[6] ? 'anchor' : '')).join('') || '<div class="ln">no other lines</div>';
+      box.querySelector('.anchor')?.scrollIntoView({ block: 'center' }); } catch (err) { box.textContent = err.message; }
+    return; }
+  const ln = e.target.closest('.ln[data-i]'); if (!ln) return;
+  if (ln.nextElementSibling?.classList.contains('detail')) { ln.nextElementSibling.remove(); return; }
+  const r = sRows[ln.dataset.i], d = document.createElement('div'); d.className = 'detail';
+  d.innerHTML = `<dl>${['time (UTC)', 'service', 'level', 'host', 'status', 'duration_ms', 'trace_id', 'message'].map((k, i) => `<dt>${k}</dt><dd>${esc(r[i])}</dd>`).join('')}</dl>` +
+    `<button class="ghost" data-ctx="${ln.dataset.i}">Show ±30 s on ${esc(r[3])}</button><div class="ctx" hidden></div>`;
+  ln.after(d);
+});
+$('tabSearch').onclick = () => { setMode('search'); if (!sRows.length) $('qBtn').onclick(); };
+$('tabQuery').onclick = () => { setMode('query'); if (!$('stats').innerHTML) run(); };
+
+PRESETS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { setRange('now-' + p, 'now'); go(); }; $('presets').appendChild(b); });
 async function ask() {
   const question = $('ask').value.trim(); if (!question) return;
   $('err').textContent = ''; $('askNote').textContent = 'Translating…';
@@ -278,7 +413,7 @@ $('askBtn').onclick = ask;
 $('ask').addEventListener('keydown', e => { if (e.key === 'Enter') ask(); });
 $('run').onclick = run;
 $('sql').addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') run(); });
-['from', 'to'].forEach(id => $(id).addEventListener('change', () => { setRange($('from').value, $('to').value); run(); }));
+['from', 'to'].forEach(id => $(id).addEventListener('change', () => { setRange($('from').value, $('to').value); go(); }));
 $('chartType').onchange = run;
 $('save').onclick = async () => {
   try { const v = await api('/api/views', { body: { name: $('viewName').value, sql: $('sql').value, chart: $('chartType').value, from: $('from').value, to: $('to').value } });
@@ -293,6 +428,9 @@ function toast(m) { $('toast').textContent = m; setTimeout(() => $('toast').text
   api('/api/stats').then(s => { const l = s.tables.logs || { rows: 0, disk_bytes: 0, uncompressed_bytes: 1 };
     $('meta').textContent = `${fmtN(l.rows)} log rows · ${fmtBytes(l.disk_bytes)} on disk (${(l.uncompressed_bytes / Math.max(1, l.disk_bytes)).toFixed(1)}× compression) · ClickHouse (chDB) · times in UTC`; });
   await refreshViews();
+  const sh = location.hash.match(/^#s=(.+)$/);
+  if (sh) { try { const st = JSON.parse(decodeURIComponent(escape(atob(sh[1].replace(/-/g, '+').replace(/_/g, '/')))));
+    $('q').value = st.q || ''; setRange(st.from || 'now-1h', st.to || 'now'); setMode('search'); doSearch(); return; } catch {} }
   const name = new URLSearchParams(location.search).get('view'), h = location.hash.match(/^#q=(.+)$/);
   if (h) { try { load(JSON.parse(decodeURIComponent(escape(atob(h[1].replace(/-/g, '+').replace(/_/g, '/')))))); return; } catch {} }
   load(views.find(v => v.name === name) || views[0] || { sql: 'SELECT $__bucket(minute) AS t, level, sum(count) AS logs\nFROM logs_1m\nWHERE $__timeFilter(minute)\nGROUP BY t, level\nORDER BY t, level' });
