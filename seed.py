@@ -56,11 +56,17 @@ def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: 
 def seed(eng: Engine, rows: int = 20_000_000, days: int = 7) -> None:
     now_ms = int(time.time() * 1000)
     start_ms = now_ms - days * 86_400_000
-    inc_lo, inc_hi = now_ms - 140 * 60_000, now_ms - 120 * 60_000
+    # Incidents: one ~2h ago, and (when there is that much history) one 75 days back, to test old ranges.
+    incidents = [(now_ms - 140 * 60_000, now_ms - 120 * 60_000)]
+    if days > 76:
+        old = now_ms - 75 * 86_400_000 - 5 * 3_600_000
+        incidents.append((old, old + 20 * 60_000))
     per_chunk = rows // days
     t0 = time.time()
     for d in range(days):
-        insert_chunk(eng, per_chunk, start_ms + d * 86_400_000, 86_400_000, d, inc_lo, inc_hi)
+        lo = start_ms + d * 86_400_000
+        inc_lo, inc_hi = next((i for i in incidents if i[0] < lo + 86_400_000 and i[1] > lo), (0, 0))
+        insert_chunk(eng, per_chunk, lo, 86_400_000, d, inc_lo, inc_hi)
         print(f"  day {d + 1}/{days}: {per_chunk * (d + 1):,} rows  ({time.time() - t0:.1f}s)", flush=True)
     eng.raw("OPTIMIZE TABLE logs_1m FINAL", "Null")
     for name, sql, chart, frm in DEFAULT_VIEWS:
