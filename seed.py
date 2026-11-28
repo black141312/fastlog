@@ -1,0 +1,75 @@
+"""Generate synthetic logs inside ClickHouse: `python seed.py [rows] [days]`.
+
+Data ends at "now" so relative ranges (now-15m ...) work. A fake incident
+(payments 5xx + latency spike, ~2h ago for 20 min) makes the charts worth looking at.
+"""
+import sys
+import time
+
+from engine import DEFAULT_VIEWS, Engine
+
+
+RATE = 82  # rows/s of the synthetic stream (~50M rows / 7 days)
+
+
+def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: int = 0, inc_hi: int = 0) -> None:
+    """Insert n synthetic rows with ts uniformly in [lo, lo + span_ms) (epoch millis)."""
+    eng.raw(f"""
+    INSERT INTO logs
+    SELECT
+        fromUnixTimestamp64Milli(t_ms, 'UTC') AS ts,
+        service,
+        multiIf(is_err, 'ERROR', r < 90, 'WARN', r < 260, 'DEBUG', 'INFO') AS level,
+        concat(service, '-', toString(h % 6)) AS host,
+        multiIf(is_err, [500, 502, 503, 504][1 + h % 4],
+                r < 90, [400, 401, 404, 429][1 + h % 4],
+                [200, 200, 200, 201, 204][1 + h % 5]) AS status,
+        toUInt32(least(60000, exp(3.4 + 0.9 * norm) * if(incident, 9, 1) * if(service = 'search', 2.5, 1))) AS duration_ms,
+        lower(hex(h)) AS trace_id,
+        multiIf(
+            is_err, concat(['upstream timeout calling ', 'connection refused to ', 'deadlock detected writing ',
+                            'unhandled exception in handler for '][1 + bitShiftRight(h, 12) % 4],
+                           ['postgres', 'redis', 'kafka', 'stripe-api', 'inventory-svc'][1 + bitShiftRight(h, 16) % 5],
+                           ' after ', toString(1000 + h % 9000), 'ms retry=', toString(h % 4)),
+            r < 90, concat(['rate limit exceeded for user ', 'invalid token for user ', 'slow query detected user ',
+                            'cache miss storm key user '][1 + bitShiftRight(h, 12) % 4], toString(h % 50000)),
+            concat(['GET', 'GET', 'POST', 'PUT', 'DELETE'][1 + bitShiftRight(h, 12) % 5], ' /api/v1/',
+                   ['orders', 'users', 'cart', 'checkout', 'search', 'items'][1 + bitShiftRight(h, 16) % 6], '/',
+                   toString(h % 100000), ' user=', toString(bitShiftRight(h, 7) % 50000), ' bytes=', toString(h % 20000))
+        ) AS message
+    FROM (
+        SELECT
+            cityHash64(number, {salt}) AS h,
+            toInt64({lo} + cityHash64(number, {salt}, 1) % {span_ms}) AS t_ms,
+            ['api-gateway', 'api-gateway', 'api-gateway', 'auth', 'auth', 'payments', 'orders', 'orders',
+             'search', 'search', 'inventory', 'notifications', 'billing'][1 + bitShiftRight(h, 3) % 13] AS service,
+            bitShiftRight(h, 24) % 1000 AS r,
+            randNormal(0, 1) AS norm,
+            service = 'payments' AND t_ms BETWEEN {inc_lo} AND {inc_hi} AS incident,
+            r < if(incident, 450, 18) AS is_err
+        FROM numbers_mt({n})
+    )
+    """, "Null")
+
+
+def seed(eng: Engine, rows: int = 20_000_000, days: int = 7) -> None:
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - days * 86_400_000
+    inc_lo, inc_hi = now_ms - 140 * 60_000, now_ms - 120 * 60_000
+    per_chunk = rows // days
+    t0 = time.time()
+    for d in range(days):
+        insert_chunk(eng, per_chunk, start_ms + d * 86_400_000, 86_400_000, d, inc_lo, inc_hi)
+        print(f"  day {d + 1}/{days}: {per_chunk * (d + 1):,} rows  ({time.time() - t0:.1f}s)", flush=True)
+    eng.raw("OPTIMIZE TABLE logs_1m FINAL", "Null")
+    for name, sql, chart, frm in DEFAULT_VIEWS:
+        eng.save_view(name, sql, chart, frm, "now")
+    dt = time.time() - t0
+    print(f"seeded {rows:,} rows in {dt:.1f}s ({rows / dt / 1e6:.2f}M rows/s)")
+    print(eng.stats())
+
+
+if __name__ == "__main__":
+    n = int(float(sys.argv[1])) if len(sys.argv) > 1 else 20_000_000
+    days = int(sys.argv[2]) if len(sys.argv) > 2 else 7
+    seed(Engine(), n, days)

@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fastlogs</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f6f4; --surface: #ffffff; --border: #e3e3df; --grid: #ececea;
+  --text: #191919; --text2: #666666; --accent: #257de0; --danger: #c93a3b;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #111111; --surface: #191919; --border: #303030; --grid: #262626;
+    --text: #efefef; --text2: #9c9c9c; --accent: #338ced; --danger: #eb6263;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: baseline; gap: 14px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
+header h1 { font-size: 16px; margin: 0; letter-spacing: -.01em; }
+header .meta { color: var(--text2); font-size: 12px; }
+.layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 16px; padding: 16px; max-width: 1500px; margin: 0 auto; }
+@media (max-width: 800px) { .layout { grid-template-columns: 1fr; } }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text2); margin: 0 0 8px; font-weight: 600; }
+.views { list-style: none; margin: 0; padding: 0; }
+.views li { display: flex; align-items: center; border-radius: 6px; }
+.views li.active { background: var(--bg); }
+.views button.v { flex: 1; text-align: left; background: none; border: 0; color: var(--text); padding: 7px 8px; cursor: pointer; font: inherit; min-width: 0; overflow-wrap: anywhere; }
+.views button.x { background: none; border: 0; color: var(--text2); cursor: pointer; padding: 4px 8px; font-size: 15px; }
+.views button.x:hover { color: var(--danger); }
+.bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.seg button { background: var(--surface); border: 0; border-right: 1px solid var(--border); color: var(--text); padding: 6px 11px; cursor: pointer; font: inherit; }
+.seg button:last-child { border-right: 0; }
+.seg button.on { background: var(--accent); color: #fff; }
+input, select, textarea { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font: inherit; }
+input.t { width: 150px; }
+textarea { width: 100%; min-height: 128px; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; display: block; }
+button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font: inherit; font-weight: 600; }
+button.ghost { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font: inherit; }
+.spacer { flex: 1; }
+.stats { display: flex; gap: 18px; flex-wrap: wrap; color: var(--text2); font-size: 12px; margin: 10px 0 2px; font-variant-numeric: tabular-nums; }
+.stats b { color: var(--text); font-size: 15px; font-weight: 650; margin-right: 4px; }
+.err { color: var(--danger); white-space: pre-wrap; font: 13px ui-monospace, monospace; margin-top: 10px; }
+#chart { position: relative; margin-top: 12px; }
+#chart svg { display: block; width: 100%; height: auto; }
+#chart text { fill: var(--text2); font-size: 11px; font-variant-numeric: tabular-nums; }
+#chart text.lbl { fill: var(--text); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; margin: 8px 0 0; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.14); display: none; z-index: 2; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tip .h { color: var(--text2); margin-bottom: 4px; }
+.tip .r { display: flex; align-items: center; gap: 6px; }
+.tip .r i { width: 8px; height: 8px; border-radius: 2px; }
+.tip .r b { margin-left: auto; padding-left: 14px; }
+.note { color: var(--text2); font-size: 12px; margin-top: 6px; }
+.tablewrap { overflow: auto; max-height: 420px; margin-top: 12px; border: 1px solid var(--border); border-radius: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { padding: 5px 10px; text-align: left; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { position: sticky; top: 0; background: var(--surface); color: var(--text2); font-weight: 600; }
+td.n, th.n { text-align: right; }
+td.msg { white-space: normal; min-width: 320px; font-family: ui-monospace, monospace; }
+details { margin-top: 10px; color: var(--text2); font-size: 12px; }
+details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>fastlogs</h1>
+  <span class="meta" id="meta">loading…</span>
+</header>
+<div class="layout">
+  <aside class="card">
+    <h2>Saved views</h2>
+    <ul class="views" id="views"></ul>
+  </aside>
+  <main class="card">
+    <div class="bar">
+      <div class="seg" id="presets"></div>
+      <input class="t" id="from" value="now-1h" aria-label="from" title="from: now-15m, now-7d, ISO-8601 or epoch">
+      <span>→</span>
+      <input class="t" id="to" value="now" aria-label="to" title="to">
+      <select id="chartType" aria-label="chart type">
+        <option value="auto">auto chart</option><option value="line">line</option>
+        <option value="bar">bar</option><option value="table">table only</option>
+      </select>
+      <span class="spacer"></span>
+      <input id="viewName" placeholder="view name" style="width:170px" aria-label="view name">
+      <button class="ghost" id="save">Save view</button>
+    </div>
+    <textarea id="sql" spellcheck="false" aria-label="SQL"></textarea>
+    <div class="bar" style="margin:10px 0 0">
+      <button class="primary" id="run">Run ⌘/Ctrl+Enter</button>
+      <button class="ghost" id="share">Copy link</button>
+      <span class="note" id="toast"></span>
+    </div>
+    <div class="stats" id="stats"></div>
+    <div class="err" id="err"></div>
+    <div id="chart"></div>
+    <div class="tablewrap" id="tablewrap" hidden><table id="table"></table></div>
+    <details><summary>Schema &amp; macros</summary><pre id="schema"></pre></details>
+  </main>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const PRESETS = ['15m', '1h', '6h', '24h', '7d'];
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtN = n => n == null ? '–' : Math.abs(n) >= 1e9 ? (n/1e9).toFixed(1)+'B' : Math.abs(n) >= 1e6 ? (n/1e6).toFixed(1)+'M'
+  : Math.abs(n) >= 1e4 ? (n/1e3).toFixed(1)+'k' : Number.isInteger(n) ? String(n) : n.toFixed(Math.abs(n) < 10 ? 2 : 1);
+const fmtBytes = b => b >= 1e9 ? (b/1e9).toFixed(2)+' GB' : b >= 1e6 ? (b/1e6).toFixed(1)+' MB' : (b/1e3).toFixed(0)+' kB';
+const isNum = t => /^(Nullable\()?(U?Int|Float|Decimal)/.test(t);
+const isTime = t => /^(Nullable\()?Date/.test(t);
+const parseT = s => Date.parse(String(s).replace(' ', 'T') + 'Z');
+const pad = n => String(n).padStart(2, '0');
+const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const fmtT = (ms, long) => { const d = new Date(ms); const hm = pad(d.getUTCHours())+':'+pad(d.getUTCMinutes());
+  return long ? MON[d.getUTCMonth()]+' '+d.getUTCDate()+' '+hm : hm; };
+let activeView = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts && { method: opts.method || 'POST', headers: {'content-type': 'application/json'}, body: opts.body && JSON.stringify(opts.body) });
+  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
+}
+
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); const f = v / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p; }
+
+function shape(res) {
+  const cols = res.columns, ti = cols.findIndex(c => isTime(c.type));
+  const nums = cols.map((c, i) => i).filter(i => i !== ti && isNum(cols[i].type));
+  const strs = cols.map((c, i) => i).filter(i => i !== ti && !isNum(cols[i].type));
+  return { cols, ti, nums, strs };
+}
+
+function drawLine(res, sh) {
+  const map = new Map(), step = res.range.interval_s * 1000;
+  const lo = res.rows.length > 2 ? res.range.from_ms : -Infinity, hi = res.rows.length > 2 ? res.range.to_ms : Infinity;
+  for (const r of res.rows) for (const ni of sh.nums) {
+    const k = [...sh.strs.map(i => r[i]), ...(sh.nums.length > 1 || !sh.strs.length ? [sh.cols[ni].name] : [])].join(' · ');
+    if (!map.has(k)) map.set(k, []);
+    const t = parseT(r[sh.ti]);                               // edge buckets only partly inside the range would
+    if (r[ni] != null && t >= lo && t + step <= hi) map.get(k).push([t, +r[ni]]);   // plot as fake dips: skip them
+  }
+  let series = [...map].map(([name, pts]) => ({ name, pts, total: pts.reduce((a, p) => a + p[1], 0) }));
+  const all = series.length;
+  series.sort((a, b) => b.total - a.total); series = series.slice(0, 8);
+  series.sort((a, b) => a.name < b.name ? -1 : 1);          // colour follows the entity name, not its rank
+  const W = 1000, H = 340, L = 52, R = series.length <= 4 && series.length > 1 ? 120 : 16, T = 12, B = 28;
+  const x0 = res.range.from_ms, x1 = res.range.to_ms, long = x1 - x0 > 86400e3;
+  const ymax = niceMax(Math.max(0, ...series.flatMap(s => s.pts.map(p => p[1]))));
+  const X = t => L + (t - x0) / (x1 - x0) * (W - L - R), Y = v => T + (1 - v / ymax) * (H - T - B);
+  let g = '';
+  for (let i = 0; i <= 4; i++) { const v = ymax * i / 4, y = Y(v);
+    g += `<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="var(--grid)"/><text x="${L-8}" y="${y+4}" text-anchor="end">${fmtN(v)}</text>`; }
+  for (let i = 0; i <= 6; i++) { const t = x0 + (x1 - x0) * i / 6;
+    g += `<text x="${X(t)}" y="${H-8}" text-anchor="${i === 0 ? 'start' : i === 6 ? 'end' : 'middle'}">${fmtT(t, long)}</text>`; }
+  series.forEach((s, i) => {
+    s.color = `var(--s${i+1})`;
+    g += `<path d="${s.pts.map((p, j) => (j ? 'L' : 'M') + X(p[0]).toFixed(1) + ' ' + Y(p[1]).toFixed(1)).join('')}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  });
+  if (R > 16) {                                             // direct labels for <= 4 series, de-collided
+    const labs = series.filter(s => s.pts.length).map(s => ({ s, y: Y(s.pts[s.pts.length-1][1]) })).sort((a, b) => a.y - b.y);
+    for (let i = 1; i < labs.length; i++) labs[i].y = Math.max(labs[i].y, labs[i-1].y + 13);
+    for (const l of labs) g += `<text class="lbl" x="${W-R+8}" y="${l.y+4}">${esc(l.s.name.slice(0, 18))}</text>`;
+  }
+  g += `<line id="cross" y1="${T}" y2="${H-B}" stroke="var(--text2)" stroke-dasharray="3 3" visibility="hidden"/><g id="dots"></g>`;
+  const legend = series.length > 1 ? `<div class="legend">${series.map(s => `<span><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join('')}</div>` : '';
+  const note = all > 8 ? `<div class="note">Showing the 8 largest of ${all} series — full data in the table.</div>` : '';
+  $('chart').innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="time series chart (UTC)">${g}<rect id="hit" x="${L}" y="${T}" width="${W-L-R}" height="${H-T-B}" fill="transparent"/></svg>${legend}${note}<div class="tip" id="tip"></div>`;
+  const svg = $('chart').querySelector('svg'), tip = $('tip'), times = [...new Set(series.flatMap(s => s.pts.map(p => p[0])))].sort((a, b) => a - b);
+  series.forEach(s => s.byT = new Map(s.pts));
+  svg.querySelector('#hit').addEventListener('mousemove', e => {
+    const box = svg.getBoundingClientRect(), k = W / box.width, t = x0 + ((e.clientX - box.left) * k - L) / (W - L - R) * (x1 - x0);
+    if (!times.length) return;
+    let lo = 0, hi = times.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; times[m] < t ? lo = m + 1 : hi = m; }
+    const tt = lo > 0 && t - times[lo-1] < times[lo] - t ? times[lo-1] : times[lo], x = X(tt);
+    const cross = svg.querySelector('#cross'); cross.setAttribute('x1', x); cross.setAttribute('x2', x); cross.setAttribute('visibility', 'visible');
+    const rows = series.filter(s => s.byT.has(tt)).map(s => ({ s, v: s.byT.get(tt) })).sort((a, b) => b.v - a.v);
+    svg.querySelector('#dots').innerHTML = rows.map(r => `<circle cx="${x}" cy="${Y(r.v)}" r="4" fill="${r.s.color}" stroke="var(--surface)" stroke-width="2"/>`).join('');
+    tip.innerHTML = `<div class="h">${fmtT(tt, true)} UTC</div>` + rows.map(r => `<div class="r"><i style="background:${r.s.color}"></i>${esc(r.s.name)}<b>${fmtN(r.v)}</b></div>`).join('');
+    tip.style.display = 'block';
+    const px = x / k, left = px + 14 + tip.offsetWidth > box.width ? px - tip.offsetWidth - 14 : px + 14;
+    tip.style.left = left + 'px'; tip.style.top = '16px';
+  });
+  svg.addEventListener('mouseleave', () => { tip.style.display = 'none'; svg.querySelector('#cross').setAttribute('visibility', 'hidden'); svg.querySelector('#dots').innerHTML = ''; });
+}
+
+function drawBar(res, sh) {
+  const ni = sh.nums[0], rows = res.rows.slice(0, 20).map(r => ({ k: (sh.strs.length ? sh.strs : [sh.ti]).map(i => r[i]).join(' · '), v: +r[ni] }));
+  const W = 1000, rowH = 28, L = 170, R = 70, H = rows.length * rowH + 8, max = niceMax(Math.max(...rows.map(r => r.v), 0));
+  let g = '';
+  rows.forEach((r, i) => { const y = 4 + i * rowH, w = Math.max(1, r.v / max * (W - L - R));
+    g += `<text class="lbl" x="${L-10}" y="${y+16}" text-anchor="end">${esc(r.k.slice(0, 24))}</text>` +
+         `<rect x="${L}" y="${y+3}" width="${w}" height="${rowH-8}" rx="4" fill="var(--s1)"><title>${esc(r.k)}: ${r.v}</title></rect>` +
+         `<text class="lbl" x="${L+w+8}" y="${y+16}">${fmtN(r.v)}</text>`; });
+  const note = res.rows.length > 20 ? `<div class="note">Showing first 20 of ${res.rows.length} rows — full data in the table.</div>` : '';
+  $('chart').innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="bar chart of ${esc(sh.cols[ni].name)}">${g}</svg><div class="note">${esc(sh.cols[ni].name)}</div>${note}`;
+}
+
+function drawTable(res, sh) {
+  const rows = res.rows.slice(0, 500);
+  $('table').innerHTML = '<thead><tr>' + sh.cols.map(c => `<th class="${isNum(c.type) ? 'n' : ''}">${esc(c.name)}</th>`).join('') + '</tr></thead><tbody>' +
+    rows.map(r => '<tr>' + r.map((v, i) => `<td class="${isNum(sh.cols[i].type) ? 'n' : sh.cols[i].name === 'message' ? 'msg' : ''}">${esc(v ?? '')}</td>`).join('') + '</tr>').join('') + '</tbody>';
+  $('tablewrap').hidden = false;
+}
+
+async function run() {
+  $('err').textContent = ''; const t0 = performance.now();
+  const body = { sql: $('sql').value, from: $('from').value, to: $('to').value };
+  let res;
+  try { res = await api('/api/query', { body }); }
+  catch (e) { $('err').textContent = e.message; $('chart').innerHTML = ''; $('tablewrap').hidden = true; $('stats').innerHTML = ''; return; }
+  const rt = performance.now() - t0, s = res.stats, sh = shape(res);
+  $('stats').innerHTML = `<span><b>${s.engine_ms.toFixed(1)} ms</b>engine</span><span><b>${rt.toFixed(0)} ms</b>round trip</span>` +
+    `<span><b>${fmtN(s.rows_read)}</b>rows scanned</span><span><b>${fmtBytes(s.bytes_read)}</b>read</span>` +
+    `<span><b>${res.rows.length}${res.truncated ? '+' : ''}</b>rows returned</span><span><b>${res.range.interval_s}s</b>bucket</span>`;
+  let mode = $('chartType').value;
+  if (mode === 'auto') mode = sh.ti >= 0 && sh.nums.length ? 'line' : sh.strs.length && sh.nums.length && res.rows.length <= 50 ? 'bar' : 'table';
+  if (mode === 'line' && !(sh.ti >= 0 && sh.nums.length)) mode = 'table';
+  if (mode === 'bar' && !sh.nums.length) mode = 'table';
+  $('chart').innerHTML = '';
+  if (!res.rows.length) $('chart').innerHTML = '<div class="note">No rows in this time range.</div>';
+  else if (mode === 'line') drawLine(res, sh); else if (mode === 'bar') drawBar(res, sh);
+  drawTable(res, sh);
+  history.replaceState(null, '', '#q=' + btoa(unescape(encodeURIComponent(JSON.stringify({ ...body, chart: $('chartType').value }))))
+    .replace(/\+/g, '-').replace(/\//g, '_'));
+}
+
+function setRange(from, to) { $('from').value = from; $('to').value = to;
+  [...$('presets').children].forEach(b => b.classList.toggle('on', to === 'now' && from === 'now-' + b.textContent)); }
+
+function load(v) { $('sql').value = v.sql; $('chartType').value = v.chart || 'auto'; setRange(v.from || v.time_from || 'now-1h', v.to || v.time_to || 'now');
+  if (v.name) $('viewName').value = v.name; activeView = v.name || null; run(); renderViews(); }
+
+let views = [];
+function renderViews() {
+  $('views').innerHTML = views.map((v, i) => `<li class="${v.name === activeView ? 'active' : ''}"><button class="v" data-i="${i}">${esc(v.name)}</button><button class="x" data-d="${i}" title="Delete view" aria-label="Delete ${esc(v.name)}">×</button></li>`).join('') || '<li class="note">None yet</li>';
+}
+async function refreshViews() { views = await api('/api/views'); renderViews(); }
+
+$('views').addEventListener('click', async e => {
+  if (e.target.dataset.i) load(views[e.target.dataset.i]);
+  if (e.target.dataset.d) { const v = views[e.target.dataset.d];
+    if (confirm(`Delete view "${v.name}"?`)) { await api('/api/views/' + encodeURIComponent(v.name), { method: 'DELETE' }); refreshViews(); } }
+});
+PRESETS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { setRange('now-' + p, 'now'); run(); }; $('presets').appendChild(b); });
+$('run').onclick = run;
+$('sql').addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') run(); });
+['from', 'to'].forEach(id => $(id).addEventListener('change', () => { setRange($('from').value, $('to').value); run(); }));
+$('chartType').onchange = run;
+$('save').onclick = async () => {
+  try { const v = await api('/api/views', { body: { name: $('viewName').value, sql: $('sql').value, chart: $('chartType').value, from: $('from').value, to: $('to').value } });
+    activeView = v.name; await refreshViews(); toast('Saved “' + v.name + '”'); }
+  catch (e) { $('err').textContent = e.message; }
+};
+$('share').onclick = () => navigator.clipboard?.writeText(location.href).then(() => toast('Link copied'));
+function toast(m) { $('toast').textContent = m; setTimeout(() => $('toast').textContent = '', 2500); }
+
+(async () => {
+  api('/api/schema').then(j => $('schema').textContent = j.schema);
+  api('/api/stats').then(s => { const l = s.tables.logs || { rows: 0, disk_bytes: 0, uncompressed_bytes: 1 };
+    $('meta').textContent = `${fmtN(l.rows)} log rows · ${fmtBytes(l.disk_bytes)} on disk (${(l.uncompressed_bytes / Math.max(1, l.disk_bytes)).toFixed(1)}× compression) · ClickHouse (chDB) · times in UTC`; });
+  await refreshViews();
+  const name = new URLSearchParams(location.search).get('view'), h = location.hash.match(/^#q=(.+)$/);
+  if (h) { try { load(JSON.parse(decodeURIComponent(escape(atob(h[1].replace(/-/g, '+').replace(/_/g, '/')))))); return; } catch {} }
+  load(views.find(v => v.name === name) || views[0] || { sql: 'SELECT $__bucket(minute) AS t, level, sum(count) AS logs\nFROM logs_1m\nWHERE $__timeFilter(minute)\nGROUP BY t, level\nORDER BY t, level' });
+})();
+</script>
+</body>
+</html>

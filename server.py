@@ -1,0 +1,196 @@
+"""fastlogs server: one process = web UI + JSON API + MCP (streamable HTTP at /mcp).
+
+    python server.py            # http://127.0.0.1:8765  (MCP: http://127.0.0.1:8765/mcp)
+"""
+from __future__ import annotations
+
+import base64
+import functools
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import anyio
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
+
+from engine import SCHEMA_DOC, Engine, QueryError
+from seed import RATE, insert_chunk
+
+HOST = os.environ.get("FASTLOGS_HOST", "127.0.0.1")
+PORT = int(os.environ.get("FASTLOGS_PORT", "8765"))
+BASE_URL = os.environ.get("FASTLOGS_URL", f"http://{HOST}:{PORT}")
+WEB = Path(__file__).parent / "web"
+
+eng = Engine()
+mcp = MCPServer(
+    "fastlogs",
+    instructions=(
+        "Sub-second log analytics over ClickHouse. Every query needs a time range (from/to, e.g. "
+        "'now-15m'..'now'). Prefer `timeseries` and `search_logs`; use `query_logs` for custom SQL "
+        "(call `describe_schema` first). Each result includes chart_url: a link that opens the "
+        "same query as a graph; `save_view` persists it."
+    ),
+)
+
+
+def chart_url(sql: str, time_from: str, time_to: str, chart: str = "auto") -> str:
+    state = json.dumps({"sql": sql, "from": time_from, "to": time_to, "chart": chart})
+    return f"{BASE_URL}/#q={base64.urlsafe_b64encode(state.encode()).decode()}"
+
+
+def _compact(res: dict, sql: str, time_from: str, time_to: str, max_rows: int, chart: str = "auto") -> dict:
+    """Trim a result for an LLM context window; the chart link carries the full picture."""
+    rows = res["rows"]
+    return {
+        "columns": [c["name"] for c in res["columns"]],
+        "rows": rows[:max_rows],
+        "row_count": len(rows),
+        "rows_omitted": max(0, len(rows) - max_rows),
+        "interval_s": res["range"]["interval_s"],
+        "stats": res["stats"],
+        "chart_url": chart_url(sql, time_from, time_to, chart),
+    }
+
+
+def tool(fn):
+    """Register an MCP tool; QueryError becomes a readable result so the model can self-correct."""
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except QueryError as e:
+            return {"error": str(e)}
+    return mcp.tool()(wrapper)
+
+
+# ---------------------------------------------------------------- MCP tools
+@tool
+def describe_schema() -> str:
+    """Tables, columns, macros and charting conventions. Read before writing SQL for query_logs."""
+    return SCHEMA_DOC
+
+
+@tool
+def timeseries(metric: str = "count", group_by: str = "", service: str = "", level: str = "",
+               time_from: str = "now-1h", time_to: str = "now", max_rows: int = 300) -> dict:
+    """Time-bucketed metric over a time range (auto bucket size, auto rollup table).
+
+    metric: count | errors | error_rate_pct | avg_duration_ms | p50_duration_ms | p95_duration_ms | p99_duration_ms
+    group_by: '' | 'service' | 'level'.  time_from/time_to: 'now-15m', 'now-7d', ISO-8601 or epoch.
+    """
+    sql = eng.timeseries_sql(metric, group_by, service, level, time_from, time_to)
+    return _compact(eng.query(sql, time_from, time_to), sql, time_from, time_to, max_rows, "line")
+
+
+@tool
+def search_logs(text: str = "", service: str = "", level: str = "", time_from: str = "now-15m",
+                time_to: str = "now", limit: int = 50) -> dict:
+    """Newest-first log lines in a time range. `text` words are ANDed whole-token matches
+    (case-sensitive) served by the full-text index; service/level are exact filters."""
+    sql = eng.search_sql(text, service, level, limit)
+    return _compact(eng.query(sql, time_from, time_to), sql, time_from, time_to, limit, "table")
+
+
+@tool
+def query_logs(sql: str, time_from: str = "now-1h", time_to: str = "now", max_rows: int = 200) -> dict:
+    """Run read-only ClickHouse SQL. Must contain $__timeFilter(ts) (or $__timeFilter(minute) on
+    logs_1m). $__bucket(col) gives an auto-sized time bucket. Capped at 5s / 5000 rows."""
+    return _compact(eng.query(sql, time_from, time_to), sql, time_from, time_to, max_rows)
+
+
+@tool
+def save_view(name: str, sql: str, chart: str = "auto", time_from: str = "now-1h", time_to: str = "now") -> dict:
+    """Save (or overwrite) a named analytical view: SQL + time range + chart type (auto|line|bar|table)."""
+    v = eng.save_view(name, sql, chart, time_from, time_to)
+    return {**v, "chart_url": f"{BASE_URL}/?view={name.replace(' ', '%20')}"}
+
+
+@tool
+def list_views() -> list[dict]:
+    """All saved analytical views."""
+    return eng.list_views()
+
+
+@tool
+def run_view(name: str, time_from: str = "", time_to: str = "", max_rows: int = 200) -> dict:
+    """Run a saved view, optionally overriding its time range."""
+    v = eng.get_view(name)
+    f, t = time_from or v["time_from"], time_to or v["time_to"]
+    return _compact(eng.query(v["sql"], f, t), v["sql"], f, t, max_rows, v["chart"])
+
+
+# ---------------------------------------------------------------- HTTP API for the UI
+async def _call(fn, *a, **kw):
+    try:
+        return JSONResponse(await anyio.to_thread.run_sync(lambda: fn(*a, **kw)))
+    except QueryError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
+@mcp.custom_route("/", methods=["GET"])
+async def index(_: Request):
+    return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route("/api/query", methods=["POST"])
+async def api_query(req: Request):
+    b = await req.json()
+    return await _call(eng.query, b.get("sql", ""), b.get("from", "now-1h"), b.get("to", "now"),
+                       int(b.get("limit", 5000)))
+
+
+@mcp.custom_route("/api/views", methods=["GET", "POST"])
+async def api_views(req: Request):
+    if req.method == "GET":
+        return await _call(eng.list_views)
+    b = await req.json()
+    return await _call(eng.save_view, b.get("name", ""), b.get("sql", ""), b.get("chart", "auto"),
+                       b.get("from", "now-1h"), b.get("to", "now"))
+
+
+@mcp.custom_route("/api/views/{name}", methods=["DELETE"])
+async def api_view_delete(req: Request):
+    return await _call(lambda: {"deleted": eng.delete_view(req.path_params["name"])})
+
+
+@mcp.custom_route("/api/stats", methods=["GET"])
+async def api_stats(_: Request):
+    return await _call(eng.stats)
+
+
+@mcp.custom_route("/api/schema", methods=["GET"])
+async def api_schema(_: Request):
+    return JSONResponse({"schema": SCHEMA_DOC})
+
+
+app = mcp.streamable_http_app(stateless_http=True, json_response=True, host=HOST)
+
+def live_ingest(period: float = 2.0) -> None:
+    """Keep the demo data flowing: backfill the gap since the last row, then append every 2s.
+    Also shows ingest + rollup maintenance running alongside queries."""
+    try:
+        last = int(json.loads(eng.raw("SELECT toUnixTimestamp64Milli(max(ts)) FROM logs").data())["data"][0][0])
+    except Exception:
+        last = 0
+    now = int(time.time() * 1000)
+    last = max(last, now - 86_400_000) if last else now
+    salt = now
+    while True:
+        now = int(time.time() * 1000)
+        n = (now - last) * RATE // 1000
+        if n > 0:
+            insert_chunk(eng, n, last, now - last, salt)
+            last, salt = now, salt + 1
+        time.sleep(period)
+
+
+if __name__ == "__main__":
+    if os.environ.get("FASTLOGS_LIVE", "1") != "0":
+        threading.Thread(target=live_ingest, daemon=True).start()
+    print(f"fastlogs UI  {BASE_URL}/\nfastlogs MCP {BASE_URL}/mcp")
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
