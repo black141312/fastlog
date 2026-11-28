@@ -88,6 +88,13 @@ EQUIV = [
      "SELECT toStartOfInterval(ts, INTERVAL 300 second) t, level, count(), avg(duration_ms) FROM logs WHERE $__timeFilter(ts) AND service='payments' AND level!='DEBUG' GROUP BY t, level ORDER BY t, level"),
     ("| timechart count",
      "SELECT toStartOfInterval(ts, INTERVAL 120 second) t, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t ORDER BY t"),
+    # hourly rollups (logs_1h / logs_1h_dims + raw edge hours) must also be exact
+    ("level=ERROR | timechart span=1h count, avg(duration_ms) AS a by service",
+     "SELECT toStartOfInterval(ts, INTERVAL 3600 second) t, service, count(), avg(duration_ms) FROM logs WHERE $__timeFilter(ts) AND level='ERROR' GROUP BY t, service ORDER BY t, service"),
+    ("status>=500 service=payments | timechart span=2h count by host",
+     "SELECT toStartOfInterval(ts, INTERVAL 7200 second) t, host, count() FROM logs WHERE $__timeFilter(ts) AND status>=500 AND service='payments' GROUP BY t, host ORDER BY t, host"),
+    ("| timechart span=1h count by status",
+     "SELECT toStartOfInterval(ts, INTERVAL 3600 second) t, status, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t, status ORDER BY t, status"),
     ("| top limit=3 service | fields service, count",
      "SELECT service, count() c FROM logs WHERE $__timeFilter(ts) GROUP BY service ORDER BY c DESC LIMIT 3"),
     ("service=auth | sort -duration_ms, _time | head 5 | table trace_id",

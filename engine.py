@@ -66,6 +66,51 @@ SCHEMA = [
         quantilesTDigestState(0.5, 0.95, 0.99)(duration_ms) AS duration_q
     FROM logs GROUP BY minute, service, level
     """,
+    # Hourly tier of the same rollup: what month/year-long charts read (a year = ~280k rows).
+    """
+    CREATE TABLE IF NOT EXISTS logs_1h (
+        hour         DateTime('UTC'),
+        service      LowCardinality(String),
+        level        LowCardinality(String),
+        count        SimpleAggregateFunction(sum, UInt64),
+        errors_5xx   SimpleAggregateFunction(sum, UInt64),
+        duration_sum SimpleAggregateFunction(sum, UInt64),
+        duration_q   AggregateFunction(quantilesTDigest(0.5, 0.95, 0.99), UInt32)
+    )
+    ENGINE = AggregatingMergeTree
+    PARTITION BY toYYYYMM(hour)
+    ORDER BY (service, level, hour)
+    """,
+    """
+    CREATE MATERIALIZED VIEW IF NOT EXISTS logs_1h_mv TO logs_1h AS
+    SELECT
+        toStartOfHour(ts) AS hour, service, level,
+        count() AS count,
+        countIf(status >= 500) AS errors_5xx,
+        sum(duration_ms) AS duration_sum,
+        quantilesTDigestState(0.5, 0.95, 0.99)(duration_ms) AS duration_q
+    FROM logs GROUP BY hour, service, level
+    """,
+    # Hourly counts for the other dimensions people chart (host, status code). Plain sums only,
+    # so it stays small and cheap to scan.
+    """
+    CREATE TABLE IF NOT EXISTS logs_1h_dims (
+        hour         DateTime('UTC'),
+        service      LowCardinality(String),
+        host         LowCardinality(String),
+        status       UInt16,
+        count        SimpleAggregateFunction(sum, UInt64),
+        duration_sum SimpleAggregateFunction(sum, UInt64)
+    )
+    ENGINE = AggregatingMergeTree
+    PARTITION BY toYYYYMM(hour)
+    ORDER BY (service, host, status, hour)
+    """,
+    """
+    CREATE MATERIALIZED VIEW IF NOT EXISTS logs_1h_dims_mv TO logs_1h_dims AS
+    SELECT toStartOfHour(ts) AS hour, service, host, status, count() AS count, sum(duration_ms) AS duration_sum
+    FROM logs GROUP BY hour, service, host, status
+    """,
 ]
 
 SCHEMA_DOC = """\
@@ -75,6 +120,9 @@ logs  -- raw events, ORDER BY (service, level, ts), partitioned by day
   ts DateTime64(3,'UTC'), service, level (DEBUG|INFO|WARN|ERROR), host,
   status UInt16, duration_ms UInt32, trace_id String, message String
   full-text: hasToken(message, 'word') uses the inverted index (case-insensitive; pass the word in lower case)
+
+logs_1h  -- same columns as logs_1m but per hour (column `hour`): use for ranges of weeks to a year
+logs_1h_dims  -- hour, service, host, status, count, duration_sum: hourly counts by host / status code
 
 logs_1m  -- 1-minute rollup (use for ranges > ~1h; far fewer rows)
   minute DateTime, service, level,
@@ -289,7 +337,7 @@ class Engine:
             raise QueryError("group_by must be '', 'service' or 'level'")
         step = pick_interval(parse_time(time_from), parse_time(time_to))
         rollup = step >= 60  # bucket is a whole number of minutes -> rollup is exact
-        table, tcol = ("logs_1m", "minute") if rollup else ("logs", "ts")
+        table, tcol = ("logs_1h", "hour") if step >= 3600 else ("logs_1m", "minute") if rollup else ("logs", "ts")
         cond = [f"$__timeFilter({tcol})"]
         if service:
             cond.append(f"service = {q(service)}")

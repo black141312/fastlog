@@ -319,16 +319,24 @@ NUM_AGGS = {"sum": "sum", "avg": "avg", "mean": "avg", "median": "median", "stde
             "stdevp": "stddevPop", "var": "varSamp", "varp": "varPop"}
 
 
-# Rollup routing: `<service/level filters> | timechart|stats count/sum/avg(duration_ms) [by service|level]`
-# is answered from logs_1m for whole minutes plus raw rows for the two partial edge minutes,
-# so the result is exact but reads thousands of rows instead of the whole range.
-_LO = "toStartOfMinute(addMilliseconds($__from, 59999))"
-_HI = "toStartOfMinute($__to)"
-ROLLUP_BASE = (
-    "SELECT toDateTime64(minute, 3, 'UTC') AS _time, service, level, count AS c, duration_sum AS s\nFROM logs_1m\n"
-    f"WHERE minute >= {_LO} AND minute < {_HI}{{where}}\nUNION ALL\n"
-    "SELECT toDateTime64(toStartOfMinute(ts), 3, 'UTC') AS _time, service, level, toUInt64(1) AS c, toUInt64(duration_ms) AS s\nFROM logs\n"
-    f"WHERE $__timeFilter(ts) AND (ts < {_LO} OR ts >= {_HI}){{where}}")
+# Rollup routing: `<filters> | timechart|stats count/sum/avg(duration_ms) [by ...]` is answered from a
+# rollup table for whole minutes/hours plus raw rows for the two partial edge buckets, so the result
+# is exact but reads thousands of rows instead of the whole range.
+ROLLUPS = {  # kind -> (table, time column, truncation fn, ms to add before truncating, dimensions)
+    "m": ("logs_1m", "minute", "toStartOfMinute", 59_999, ("service", "level")),
+    "h": ("logs_1h", "hour", "toStartOfHour", 3_599_999, ("service", "level")),
+    "d": ("logs_1h_dims", "hour", "toStartOfHour", 3_599_999, ("service", "host", "status")),
+}
+
+
+def rollup_base(kind: str, where: str) -> str:
+    table, col, trunc, pad, dims = ROLLUPS[kind]
+    lo, hi = f"{trunc}(addMilliseconds($__from, {pad}))", f"{trunc}($__to)"
+    d = ", ".join(dims)
+    return (f"SELECT toDateTime64({col}, 3, 'UTC') AS _time, {d}, count AS c, duration_sum AS s\nFROM {table}\n"
+            f"WHERE {col} >= {lo} AND {col} < {hi}{where}\nUNION ALL\n"
+            f"SELECT toDateTime64({trunc}(ts), 3, 'UTC') AS _time, {d}, toUInt64(1) AS c, toUInt64(duration_ms) AS s\nFROM logs\n"
+            f"WHERE $__timeFilter(ts) AND (ts < {lo} OR ts >= {hi}){where}")
 
 
 class Compiler:
@@ -1023,11 +1031,12 @@ class Compiler:
     }
 
     def try_rollup(self, name: str, rest: str) -> bool:
-        """Compile `timechart`/`stats` straight off the 1-minute rollup when that is exact."""
-        if name not in ("timechart", "stats") or not self.base_uses <= {"service", "level"} or self.extras:
+        """Compile `timechart`/`stats` straight off a rollup table when that is exact."""
+        dims_a, dims_b = set(ROLLUPS["m"][4]), set(ROLLUPS["d"][4])
+        if name not in ("timechart", "stats") or not self.base_uses <= dims_a | dims_b or self.extras:
             return False
         p = Toks(lex_expr(rest))
-        span = None
+        span, secs = None, None
         if name == "timechart":
             while True:
                 o = p.option("span", "limit", "bins", "useother", "usenull")
@@ -1063,15 +1072,25 @@ class Compiler:
         if p.kw("BY"):
             while not p.done():
                 b = p.next()[1]
-                if b not in ("service", "level") or b in by:
+                if b not in dims_a | dims_b or b in by:
                     return False
                 by.append(b)
                 p.op(",")
         if not aggs or (name == "timechart" and len(by) > 1):
             return False
+        # hourly tables only when buckets are whole hours (timechart) or the range is long (stats)
+        hourly = secs % 3600 == 0 if name == "timechart" else bool(self.step and self.step >= 3600)
+        need = self.base_uses | set(by)
+        if need <= dims_a:
+            kind = "h" if hourly else "m"
+        elif need <= dims_b and hourly:
+            kind = "d"
+        else:
+            return False
         where = "".join(f" AND {w}" for w in self.base_where if w != "1")
-        self.base_override = ROLLUP_BASE.format(where=where)
-        self.fields = {"_time": "time", "service": "str", "level": "str", "c": "num", "s": "num"}
+        self.base_override = rollup_base(kind, where)
+        self.fields = {"_time": "time", "c": "num", "s": "num",
+                       **{d: ("num" if d == "status" else "str") for d in ROLLUPS[kind][4]}}
         self.raw_scope = False
         if name == "timechart":
             self.bucket("_time", span)
