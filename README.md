@@ -134,31 +134,62 @@ ClickHouse is also what most of the newer observability stacks are built on (Sig
 ## Architecture
 
 ```
- apps / agents ──► OTel Collector / Vector ──► (Kafka, optional buffer) ──► ClickHouse
-                                                                             │
-                                               logs      raw, ORDER BY (service, level, ts), PARTITION BY day,
-                                                         text index on message
-                                               logs_1m   1-minute rollup, kept current by a materialized view
-                                               logs_1h   hourly rollup by service/level; logs_1h_dims hourly by service/host/status
-                                                                             │
-                                                       fastlogs query layer  (this POC: engine.py)
-                                                       • every query must carry $__timeFilter → bounded scan
-                                                       • auto bucket size (~300 points) and auto rollup choice
-                                                       • read-only, 5 s / 5000-row caps
-                                                       • saved views (SQL + range + chart type)
-                                                        ┌────────────┴────────────┐
-                                                   Web UI (graph)            MCP server (/mcp)
+  Apps / services / agents
+            │  logs
+            ▼
+  Collector (OTel Collector or Vector)      ← not built; the POC uses a synthetic generator
+            │  batched inserts
+            ▼
+┌──────────────────────── ClickHouse (embedded as chDB in the POC) ─────────────────────────┐
+│                                                                                           │
+│  logs            raw events, one partition per day, sorted by (service, level, time)      │
+│                  + full-text index on the message                                         │
+│      │ on every insert, materialized views keep these up to date:                         │
+│      ├─► logs_1m        per minute × service, level   (counts, errors, latency p50/95/99) │
+│      ├─► logs_1h        per hour   × service, level   (same, for weeks-to-a-year charts)  │
+│      └─► logs_1h_dims   per hour   × service, host, status code  (counts, latency sum)    │
+│                                                                                           │
+└──────────────────────────────────────────┬────────────────────────────────────────────────┘
+                                           │ SQL
+┌──────────────────────────────────────────┴────────────────────────────────────────────────┐
+│  Query layer  (engine.py, spl.py, nl.py)                                                  │
+│   • plain English → SPL  (Claude, or built-in rules when no API key)                      │
+│   • Splunk SPL → ClickHouse SQL                                                           │
+│   • every query must carry a time range → bounded scan                                    │
+│   • picks the smallest table that gives an exact answer (raw / 1m / 1h / 1h_dims)         │
+│   • read-only, 5 s and 5000-row caps                                                      │
+│   • saved views (SQL or SPL + time range + chart type)                                    │
+│   • debugging: error patterns, spike detection, context around a failure                  │
+└───────────────┬───────────────────────────────────────────────┬───────────────────────────┘
+                │ HTTP JSON                                     │ MCP (HTTP, /mcp)
+                ▼                                               ▼
+   Web UI  (web/index.html)                        Claude / any MCP client
+   Ask box, query box → graph or table,            diagnose · find_errors · log_patterns ·
+   time range picker, save view, share link        log_context · ask_logs · timeseries ·
+                                                   search_logs · splunk_search · query_logs ·
+                                                   saved views
 ```
 
-The POC runs ClickHouse **embedded** via [chDB](https://github.com/chdb-io/chdb) so there is no
-infra to stand up. The schema and SQL are unchanged on a real ClickHouse server; only
-`Engine.raw/query` would switch to an HTTP client.
+How a request flows:
+
+1. **Ingest** — a log line lands in `logs`; the three rollup tables update in the same insert.
+2. **Query** — the UI or Claude sends a question, SPL or SQL plus a time range to the query layer.
+3. **Routing** — the query layer picks a table: short ranges, text search and fields not in a rollup
+   read raw `logs`, opening only the days in range; charts by service or level read the 1-minute or
+   1-hour rollup; charts by host or status code over long ranges read the hourly dims rollup.
+4. **Result** — rows go back to the UI as a graph, or to Claude as compact JSON with a link that
+   opens the same graph.
+
+The POC runs all of this as one process (`server.py`) with ClickHouse **embedded** via
+[chDB](https://github.com/chdb-io/chdb), so there is no infra to stand up. The schema and SQL are
+unchanged on a real ClickHouse server or cluster; only `Engine.raw/query` would switch to an HTTP
+client. The collector at the top is the one box that is not built.
 
 Three things do the work for speed:
 
 1. **Time-bounded by construction** — queries without `$__timeFilter(...)` are rejected, so nothing scans all history by accident (important when an LLM writes the SQL).
-2. **Sort key + daily partitions** — a 15-minute window touches one partition and a few granules per service/level.
-3. **Rollup table** — any chart whose bucket is ≥ 1 minute is answered from `logs_1m`.
+2. **Sort key + daily partitions** — a 1-hour window touches one day's partition and a few granules per service/level, whether it is today or 3 months ago.
+3. **Rollup tables** — charts whose buckets are whole minutes or hours are answered from `logs_1m`, `logs_1h` or `logs_1h_dims` instead of raw rows.
 
 ## Measured (this container: 4 vCPU, 15 GB RAM, 50 M rows, 1.63 GB on disk)
 
