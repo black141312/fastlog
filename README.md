@@ -254,6 +254,16 @@ partitions, OS cache dropped before each window, so the first run is cold):
 | 75 days back | 7–45 ms | 6–42 ms |
 | 89 days back | 7–40 ms | 6–40 ms |
 
+The same test on a full year (300 M rows over 366 daily partitions, `python bench_old.py 0 90 180 270 364`):
+
+| 1-hour window | Cold first run | Warm |
+|---|---:|---:|
+| now | 8–52 ms | 7–40 ms |
+| 90 days back | 7–40 ms | 6–42 ms |
+| 180 days back | 8–73 ms | 7–62 ms |
+| 270 days back | 8–42 ms | 7–41 ms |
+| 364 days back | 8–39 ms | 7–41 ms |
+
 Ten queries per window: rollup chart, raw aggregation, SPL timechart/stats/rex, text search,
 search-time field filter, newest lines, `diagnose`, `find_errors`. Age makes no difference because
 a 1-hour range only opens that day's partition. `diagnose` also found an incident planted 75 days

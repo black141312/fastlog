@@ -1,13 +1,15 @@
-"""1-hour windows far in the past: `FASTLOGS_DATA=... python bench_old.py` (seed with 90 days first:
-`python seed.py 3e8 90`).
+"""1-hour windows far in the past: `FASTLOGS_DATA=... python bench_old.py [days back ...]` (seed with
+90 days or a year first: `python seed.py 3e8 90`). Default windows: 0 30 60 75 89 days back; for a
+year of data pass e.g. `0 90 180 270 364`.
 
-For each window (now, 30, 60, 75, 89 days back) every query runs once COLD - the OS page cache is
+For each window every query runs once COLD - the OS page cache is
 dropped first when running as root, and that day's partition has not been touched by this process -
 then 5 more times warm. Old data is exactly the case where nothing is cached.
 """
 import json
 import os
 import statistics
+import sys
 import time
 
 from engine import Engine
@@ -46,7 +48,7 @@ QUERIES = [
 ]
 
 worst = 0.0
-for back in (0, 30, 60, 75, 89):
+for back in ([int(x) for x in sys.argv[1:]] or [0, 30, 60, 75, 89]):
     t = end - back * D
     f = t - H
     dropped = drop_caches()
