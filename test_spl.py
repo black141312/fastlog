@@ -10,7 +10,7 @@ from engine import Engine, QueryError
 
 eng = Engine()
 now = int(time.time())
-F, T = (now - 6 * 3600) * 1000, (now - 60) * 1000   # fixed window so both sides see the same rows
+F, T = (now - 6 * 3600) * 1000 + 137, (now - 60) * 1000 + 911   # fixed, not minute-aligned, window
 
 RUNS = [
     "error",
@@ -74,6 +74,15 @@ EQUIV = [
      r"SELECT count() FROM logs WHERE $__timeFilter(ts) AND match(message, '\\buser=42\\b')"),
     ("| timechart span=10m count by level",
      "SELECT toStartOfInterval(ts, INTERVAL 600 second) t, level, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t, level ORDER BY t, level"),
+    ("| timechart span=1m count by level",   # > 1000 rows: aggregates must never be truncated
+     "SELECT toStartOfInterval(ts, INTERVAL 60 second) t, level, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t, level ORDER BY t, level"),
+    # rollup-routed (logs_1m + raw edge minutes) must equal a raw scan exactly
+    ("| stats count, sum(duration_ms) AS s by service, level",
+     "SELECT service, level, count(), sum(duration_ms) FROM logs WHERE $__timeFilter(ts) GROUP BY service, level ORDER BY service, level"),
+    ("service=payments level!=DEBUG | timechart span=5m count, avg(duration_ms) AS a by level",
+     "SELECT toStartOfInterval(ts, INTERVAL 300 second) t, level, count(), avg(duration_ms) FROM logs WHERE $__timeFilter(ts) AND service='payments' AND level!='DEBUG' GROUP BY t, level ORDER BY t, level"),
+    ("| timechart count",
+     "SELECT toStartOfInterval(ts, INTERVAL 120 second) t, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t ORDER BY t"),
     ("| top limit=3 service | fields service, count",
      "SELECT service, count() c FROM logs WHERE $__timeFilter(ts) GROUP BY service ORDER BY c DESC LIMIT 3"),
     ("service=auth | sort -duration_ms, _time | head 5 | table trace_id",

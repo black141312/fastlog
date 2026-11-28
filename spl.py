@@ -315,8 +315,23 @@ NUM_AGGS = {"sum": "sum", "avg": "avg", "mean": "avg", "median": "median", "stde
             "stdevp": "stddevPop", "var": "varSamp", "varp": "varPop"}
 
 
+# Rollup routing: `<service/level filters> | timechart|stats count/sum/avg(duration_ms) [by service|level]`
+# is answered from logs_1m for whole minutes plus raw rows for the two partial edge minutes,
+# so the result is exact but reads thousands of rows instead of the whole range.
+_LO = "toStartOfMinute(addMilliseconds($__from, 59999))"
+_HI = "toStartOfMinute($__to)"
+ROLLUP_BASE = (
+    "SELECT toDateTime64(minute, 3, 'UTC') AS _time, service, level, count AS c, duration_sum AS s\nFROM logs_1m\n"
+    f"WHERE minute >= {_LO} AND minute < {_HI}{{where}}\nUNION ALL\n"
+    "SELECT toDateTime64(toStartOfMinute(ts), 3, 'UTC') AS _time, service, level, toUInt64(1) AS c, toUInt64(duration_ms) AS s\nFROM logs\n"
+    f"WHERE $__timeFilter(ts) AND (ts < {_LO} OR ts >= {_HI}){{where}}")
+
+
 class Compiler:
-    def __init__(self):
+    def __init__(self, step: int | None = None):
+        self.step = step                      # auto bucket seconds for this time range, if known
+        self.base_override = None
+        self.base_uses: set[str] = set()      # fields the leading search filters on ("*text*" = free text)
         self.fields = {k: v[1] for k, v in BASE_COLS.items()}
         self.extras: dict[str, str] = {}      # auto-extracted fields: name -> expr on message
         self.base_where: list[str] = []
@@ -459,6 +474,7 @@ class Compiler:
         msg = self.ref("message")[0]
         if set(term) <= {"*"}:
             return "1"
+        self.base_uses.add("*text*")
         if "*" in term:
             pat = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "%")
             return f"({msg} ILIKE {q('%' + pat + '%')})"
@@ -476,6 +492,7 @@ class Compiler:
         if name.lower() in IGNORED_SEARCH_FIELDS:
             return "1"
         sql, typ = self.ref(name)
+        self.base_uses.add(name)
         if name == "level":
             val = val.upper()
         numeric = bool(re.fullmatch(r"-?\d+(\.\d+)?", val)) and kind != "str"
@@ -972,6 +989,63 @@ class Compiler:
         "streamstats": lambda self, r: self.c_window(r, stream=True), "fillnull": c_fillnull,
     }
 
+    def try_rollup(self, name: str, rest: str) -> bool:
+        """Compile `timechart`/`stats` straight off the 1-minute rollup when that is exact."""
+        if name not in ("timechart", "stats") or not self.base_uses <= {"service", "level"} or self.extras:
+            return False
+        p = Toks(lex_expr(rest))
+        span = None
+        if name == "timechart":
+            while True:
+                o = p.option("span", "limit", "bins", "useother", "usenull")
+                if not o:
+                    break
+                span = o[1] if o[0] == "span" else span
+            try:
+                secs = span_seconds(span) if span else self.step
+            except SplError:
+                return False
+            if not secs or secs % 60:
+                return False
+        aggs = []
+        while not p.done() and not (p.peek()[0] == "id" and p.peek()[1].upper() == "BY"):
+            fn = p.next()[1]
+            f, arg = fn.lower(), None
+            if p.op("("):
+                if not p.op(")"):
+                    arg = p.next()[1]
+                    if not p.op(")"):
+                        return False
+            if f in ("count", "c") and arg is None:
+                sql, default = "sum(c)", "count"
+            elif f == "sum" and arg == "duration_ms":
+                sql, default = "sum(s)", f"{fn}(duration_ms)"
+            elif f in ("avg", "mean") and arg == "duration_ms":
+                sql, default = "(sum(s) / sum(c))", f"{fn}(duration_ms)"
+            else:
+                return False
+            aggs.append((sql, p.name() if p.kw("AS") else default, "num"))
+            p.op(",")
+        by = []
+        if p.kw("BY"):
+            while not p.done():
+                b = p.next()[1]
+                if b not in ("service", "level") or b in by:
+                    return False
+                by.append(b)
+                p.op(",")
+        if not aggs or (name == "timechart" and len(by) > 1):
+            return False
+        where = "".join(f" AND {w}" for w in self.base_where if w != "1")
+        self.base_override = ROLLUP_BASE.format(where=where)
+        self.fields = {"_time": "time", "service": "str", "level": "str", "c": "num", "s": "num"}
+        self.raw_scope = False
+        if name == "timechart":
+            self.bucket("_time", span)
+            by = ["_time"] + by
+        self.group(aggs, by)
+        return True
+
     # -------------------------------------------------- driver
     def compile(self, text: str) -> str:
         stages = split_pipes(text)
@@ -979,10 +1053,12 @@ class Compiler:
         if re.match(r"(?i)search\b", first):
             first = first[6:]
         self.c_search(first, first=True)
-        for st in stages[1:]:
+        for n, st in enumerate(stages[1:]):
             if not st:
                 raise SplError("empty pipeline stage (stray '|')")
             name, _, rest = st.partition(" ")
+            if n == 0 and self.try_rollup(name.lower(), rest):
+                continue
             fn = self.COMMANDS.get(name.lower())
             if not fn:
                 raise SplError(f"unsupported SPL command {name!r}. Supported: {', '.join(sorted(self.COMMANDS))}")
@@ -990,18 +1066,20 @@ class Compiler:
         self.default_order()
         osql = self.order_sql()
         if osql or (self.events and not self.limited):
-            self.wrap("*", (f"ORDER BY {osql}" if osql else "") + ("" if self.limited else "\nLIMIT 1000"))
+            cap = "\nLIMIT 1000" if self.events and not self.limited else ""   # raw events only; never truncate aggregates
+            self.wrap("*", (f"ORDER BY {osql}" if osql else "") + cap)
         cols = ["ts AS _time, service, level, host, status, duration_ms, trace_id, message"]
         cols += [f"{expr} AS {ident(n)}" for n, expr in self.extras.items()]
         base = (f"SELECT {', '.join(cols)}\nFROM logs\nWHERE $__timeFilter(ts)"
                 + "".join(f"\n  AND {w}" for w in self.base_where if w != "1"))
-        return self.sql.replace(SRC, base)
+        return self.sql.replace(SRC, self.base_override or base)
 
 
-def compile_spl(text: str) -> dict:
-    c = Compiler()
+def compile_spl(text: str, step: int | None = None) -> dict:
+    """step = the auto bucket size (seconds) for the query's time range, when the caller knows it."""
+    c = Compiler(step)
     sql = c.compile(text.strip())
-    return {"sql": sql, "time_from": c.time_from, "time_to": c.time_to}
+    return {"sql": sql, "time_from": c.time_from, "time_to": c.time_to, "rollup": bool(c.base_override)}
 
 
 def is_spl(text: str) -> bool:

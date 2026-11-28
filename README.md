@@ -36,9 +36,9 @@ bytes>19000 | top limit=5 user by service                 # user=, bytes= auto-e
 **Not supported (this is a core subset, not all of SPL)**
 
 - Subsearches `[...]`, `join`, `append`, `lookup`/`inputlookup`, `transaction`, `spath`, `mvexpand`, `xyseries`/`untable`, `addtotals`, `tstats`, `map`, macros, data models, `rex mode=sed`. They raise a clear error rather than returning wrong results.
-- Known differences: `chart`/`timechart ... by` return long format (one row per group) rather than pivoted columns — the UI still draws one line per group; events default to newest 1000; field *values* in `field=value` are case-sensitive (level is upper-cased for you); wildcards in bare terms match substrings; `timechart` always scans raw logs (no automatic rollup yet).
+- Known differences: `chart`/`timechart ... by` return long format (one row per group) rather than pivoted columns — the UI still draws one line per group; events default to newest 1000; field *values* in `field=value` are case-sensitive (level is upper-cased for you); wildcards in bare terms match substrings; only `count`/`sum`/`avg(duration_ms)` by service/level are rollup-routed; other aggregations scan raw rows.
 
-`python test_spl.py` runs 62 checks: 48 SPL queries execute, 8 are compared row-for-row with hand-written SQL, 6 unsupported constructs are rejected.
+`python test_spl.py` runs 66 checks: 48 SPL queries execute, 12 are compared row-for-row with hand-written SQL, 6 unsupported constructs are rejected.
 
 ## Verdict: ClickHouse
 
@@ -120,9 +120,87 @@ SPL queries on the same data (translated on the fly):
 MCP tool calls over HTTP measured 10–50 ms round trip. Ingest (synthetic, generated in-engine,
 including the text index and rollup): ~0.58 M rows/s.
 
-Caveats: data is synthetic (low-entropy messages; real logs compress differently — here only 2.9×
-because of random IDs), single node, warm cache, no concurrent load test. Cold-cache and
-billions-of-rows behaviour need a real ClickHouse server to validate.
+## Stress and reality checks
+
+All on the same 4 vCPU / 15 GB container. Scripts are in this folder.
+
+**Scale — 300 M rows, 9.5 GB** (`FASTLOGS_DATA=... python bench.py`): 25 of 26 queries under 1 s.
+
+| Query | Range | 50 M p50 | 300 M p50 |
+|---|---|---:|---:|
+| count / error-rate charts (rollup) | 6–24 h | 8 ms | 7 ms |
+| p95 by service (rollup, t-digest) | 7 d | 286 ms | 557 ms |
+| group by host, all rows (raw) | 24 h | 42 ms | 196 ms (43 M rows) |
+| text search `deadlock kafka` | 1 h | 11 ms | 19 ms |
+| text search, rare token | 7 d | 55 ms | 89 ms |
+| SPL `\| timechart span=1h count by level` | 7 d | 311 ms | **22 ms** after rollup routing (1.9 s before) |
+| SPL `\| stats p95(duration_ms) by host` | 24 h | 48 ms | 233 ms |
+| SPL `user=42 \| head 20` (search-time field) | 7 d | 398 ms | **2.2 s — over target** |
+
+The one miss filters on a field extracted from the message at query time across 123 M candidate
+rows. Fix for production: promote hot fields to real (materialized) columns.
+
+**Rollup routing (added because of the 300 M result).** `<service/level filters> | timechart|stats
+count / sum(duration_ms) / avg(duration_ms) [by service|level]` is answered from `logs_1m` for whole
+minutes plus raw rows for the two partial edge minutes, so results are exact (checked row-for-row
+against raw scans in `test_spl.py`).
+
+**Real logs.**
+- `load_hdfs.py`: the full HDFS_v1 dataset (11.2 M real lines, 1.58 GB file) loads in 18.5 s and takes 0.31 GB on disk including the text index (~5×). 11 SPL queries over the full 40 h: 8–68 ms, one `rex` + `stats` over 3 M lines at 236 ms.
+- `test_real_logs.py`: 32 000 lines from 16 systems (OpenSSH, Apache, Linux, HDFS, OpenStack, Spark, …). 14 SPL results (token/phrase/wildcard search, `key=value` extraction, `rex`, `regex`, `stats`, `top`) match counts computed independently in Python.
+
+**Concurrency** (`loadtest.py`, mixed dashboard/search/SPL queries, 50 M rows):
+
+| Clients | Queries/s | p50 | p95 | Under heavy ingest (50 k rows/s): p50 / p95 |
+|---:|---:|---:|---:|---|
+| 1 | 67 | 12 ms | 39 ms | 20 / 54 ms |
+| 4 | 69 | 50 ms | 114 ms | 81 / 149 ms |
+| 16 | 76 | 212 ms | 259 ms | 336 / 510 ms |
+| 64 | 80 | 877 ms | 941 ms | 1347 / 1682 ms — over target |
+
+Throughput is capped at ~80 queries/s by the 4 cores (each query already uses all of them), so
+latency grows with queue length. More cores or replicas are what raise this; `FASTLOGS_PARALLEL=1`
+(no query lock) made no measurable difference.
+
+**Cold start** (`coldtest.py`, fresh process, OS page cache dropped, 50 M rows): engine opens in
+~0.45 s; first run of each query 30–650 ms versus 14–480 ms warm. Caveat: this is a VM disk, so
+"dropped cache" may still be served quickly by the host.
+
+**Slow first queries after heavy writes — observed, not fully explained.** Right after a restart
+that followed bulk loading or a burst of inserts, the first text search or 7-day scan sometimes took
+2–34 s (and hit the 5 s cap), then ran normally. A second attempt to reproduce it on a settled store
+did not. Likely causes are lazy loading of the text index for newly written parts and background
+merges competing for the 4 cores. The server now warms the index at start-up (first queries after
+restart went from 450–2300 ms to 12–156 ms), but this needs watching on a real server.
+
+**DuckDB head-to-head** (`compare_duckdb.py`, same 62 M rows, same sort order, warm, median of 5):
+
+| Query | Range | ClickHouse | DuckDB |
+|---|---|---:|---:|
+| count by level, 1 h buckets | 7 d | 36 ms (rollup) | 446 ms |
+| errors by service | 24 h | 12 ms | 4 ms |
+| p95 latency by host | 24 h | 98 ms | 110 ms |
+| 5xx per minute by service | 1 h | 12 ms | 6 ms |
+| text search, newest 100 | 1 h | 26 ms | 34 ms |
+| text search, rare token | 7 d | 114 ms | 187 ms |
+| latest 100 lines, one service | 1 h | 16 ms | 5 ms |
+
+DuckDB is as fast or faster on small raw scans; ClickHouse wins where it matters at scale
+(incrementally maintained rollups, text index) and is the one built for continuous concurrent ingest.
+Disk: DuckDB 1.75 GB, ClickHouse 2.01 GB including the text index.
+
+**UI and MCP.** `ui_test`-style click-through in headless Chromium: 10/10 (run with Ctrl+Enter,
+presets, custom range, save, copy link and reopen, `?view=`, chart type, error display, delete,
+phone width). The official MCP Python SDK client connected, listed the 8 tools and called each.
+
+**Bugs these tests found and fixed:** SPL aggregates were silently capped at 1000 rows; raw event
+lists were auto-drawn as a line chart; 3 px horizontal overflow at phone width; full-range
+`timechart` scanning raw rows (now rollup-routed).
+
+**Still not tested:** a real ClickHouse server or cluster (the binary could not be run in this
+sandbox — chDB is the same engine, but server-side merges, replication and concurrency are not
+covered); Elasticsearch / Loki / Splunk itself; billions of rows; real multi-user traffic; Claude
+Code as the MCP client.
 
 ## Run
 
@@ -171,7 +249,8 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator
-- `bench.py` — latency benchmark
+- `bench.py` — latency benchmark; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
+- `test_real_logs.py`, `load_hdfs.py` — real-log checks (datasets from loghub, not included)
 - `web/index.html` — dependency-free UI (SVG charts)
 
 ## Not done / next steps for production
@@ -180,7 +259,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - Ingest via OTel Collector or Vector (`clickhouseexporter`) with batching/async inserts; Kafka if bursts need buffering.
 - Dynamic attributes: add a `JSON`/`Map` column for arbitrary fields; more rollups (per host, per status) as query patterns emerge.
 - Retention: `TTL ts + INTERVAL 30 DAY`, tiered storage to S3.
-- More SPL: `spath`/JSON fields, `transaction`, `join`/subsearches, `lookup`; route simple `timechart`/`stats` to the rollup table; pivoted `chart` output.
+- More SPL: `spath`/JSON fields, `transaction`, `join`/subsearches, `lookup`; pivoted `chart` output; materialized columns for hot search-time fields.
 - Text search is whole-token (case-insensitive); add an ngram index for fast substring/wildcard search.
 - Server-rendered PNG charts so MCP clients can show the graph inline rather than via link.
 - Alerts on saved views.

@@ -14,8 +14,8 @@ CASES = [
     ("timeseries count by level        (rollup)", eng.timeseries_sql("count", "level", time_from="now-24h"), "now-24h"),
     ("timeseries p95 by service        (rollup)", eng.timeseries_sql("p95_duration_ms", "service", time_from="now-7d"), "now-7d"),
     ("timeseries error rate by service (rollup)", eng.timeseries_sql("error_rate_pct", "service", time_from="now-6h"), "now-6h"),
-    ("timeseries count by service, 10s (raw)   ", eng.timeseries_sql("count", "service", time_from="now-15m"), "now-15m"),
-    ("timeseries p99 one service       (raw)   ", eng.timeseries_sql("p99_duration_ms", "", "payments", time_from="now-30m"), "now-30m"),
+    ("timeseries count by service, 5s  (raw)   ", "SELECT $__bucket(ts) AS t, service, count() AS c FROM logs WHERE $__timeFilter(ts) GROUP BY t, service ORDER BY t, service", "now-15m"),
+    ("timeseries p99 one service       (raw)   ", "SELECT $__bucket(ts) AS t, round(quantileTDigest(0.99)(duration_ms), 1) AS p99 FROM logs WHERE $__timeFilter(ts) AND service = 'payments' GROUP BY t ORDER BY t", "now-30m"),
     ("top services by errors           (raw)   ", "SELECT service, count() c FROM logs WHERE $__timeFilter(ts) AND level = 'ERROR' GROUP BY service ORDER BY c DESC", "now-24h"),
     ("group by host, all levels        (raw)   ", "SELECT host, count() c, avg(duration_ms) d FROM logs WHERE $__timeFilter(ts) GROUP BY host ORDER BY c DESC", "now-1h"),
     ("group by host, all levels        (raw)   ", "SELECT host, count() c, avg(duration_ms) d FROM logs WHERE $__timeFilter(ts) GROUP BY host ORDER BY c DESC", "now-24h"),
@@ -36,6 +36,8 @@ CASES = [
     ("SPL: eval + where + stats                  ", "| eval slow=if(duration_ms>500,1,0) | stats sum(slow) AS slow, count AS n by service | eval pct=round(100*slow/n,2) | where pct>0.1", "now-6h"),
     ("SPL: service=payments | dedup host         ", "service=payments level=ERROR | dedup host | table _time host message", "now-24h"),
     ("SPL: newest 1000 events, no filter         ", "*", "now-1h"),
+    ("SPL: | stats count, avg(duration_ms) by svc", "| stats count, avg(duration_ms) AS avg_ms by service", "now-7d"),
+    ("SPL: service=payments | timechart avg      ", "service=payments | timechart span=5m avg(duration_ms) AS avg_ms by level", "now-7d"),
 ]
 
 st = eng.stats()
@@ -44,12 +46,18 @@ print(f"logs: {logs['rows']:,} rows, {logs['disk_bytes'] / 1e9:.2f} GB on disk "
       f"({logs['uncompressed_bytes'] / logs['disk_bytes']:.1f}x), {logs['parts']} parts; "
       f"logs_1m: {st['tables']['logs_1m']['rows']:,} rows\n")
 print(f"{'query':45} {'range':8} {'p50 ms':>8} {'p95 ms':>8} {'max ms':>8} {'rows scanned':>13}")
+import json  # noqa: E402
+
+# Anchor ranges at the newest row, so a dataset seeded a while ago is measured the same way.
+end = int(json.loads(eng.raw("SELECT toUnixTimestamp64Milli(max(ts)) FROM logs").data())["data"][0][0])
+UNIT = {"m": 60_000, "h": 3_600_000, "d": 86_400_000}
 worst = 0.0
 for name, sql, frm in CASES:
-    eng.query(sql, frm)  # warm
+    start = end - int(frm[4:-1]) * UNIT[frm[-1]]
+    eng.query(sql, start, end, max_seconds=120)  # warm
     ts, scanned = [], 0
     for _ in range(N):
-        r = eng.query(sql, frm)
+        r = eng.query(sql, start, end)
         ts.append(r["stats"]["total_ms"])
         scanned = r["stats"]["rows_read"]
     ts.sort()

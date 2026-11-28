@@ -113,6 +113,14 @@ _FORBIDDEN_FN = re.compile(
 _FORBIDDEN_KW = re.compile(r"\b(FORMAT|SETTINGS|INTO\s+OUTFILE)\b", re.I)
 
 
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
 class QueryError(ValueError):
     pass
 
@@ -151,7 +159,9 @@ class Engine:
     def __init__(self, data_dir: Path = DATA_DIR):
         data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = data_dir
-        self.lock = threading.Lock()
+        # One query at a time by default. FASTLOGS_PARALLEL=1 lets queries overlap (chDB allows
+        # concurrent reads on one session); see loadtest.py for the measured difference.
+        self.lock = _NoLock() if os.environ.get("FASTLOGS_PARALLEL") == "1" else threading.Lock()
         self.ch = session.Session(str(data_dir / "clickhouse"))
         for ddl in SCHEMA:
             self.ch.query(ddl)
@@ -192,11 +202,14 @@ class Engine:
         if lang == "spl":
             # The translator only emits SELECTs; user text lands in quoted literals/identifiers.
             try:
-                c = compile_spl(sql)
+                spl_text = sql
+                c = compile_spl(spl_text)
+                time_from, time_to = c["time_from"] or time_from, c["time_to"] or time_to
+                # second pass with the bucket size known, so auto-span timecharts can use the rollup
+                c = compile_spl(spl_text, pick_interval(parse_time(time_from), parse_time(time_to)))
             except SplError as e:
                 raise QueryError(f"SPL: {e}") from None
             sql = c["sql"]
-            time_from, time_to = c["time_from"] or time_from, c["time_to"] or time_to
         elif ";" in sql:
             raise QueryError("one statement only")
         elif _FORBIDDEN_KW.search(sql) or _FORBIDDEN_FN.search(sql):

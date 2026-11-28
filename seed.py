@@ -3,13 +3,14 @@
 Data ends at "now" so relative ranges (now-15m ...) work. A fake incident
 (payments 5xx + latency spike, ~2h ago for 20 min) makes the charts worth looking at.
 """
+import os
 import sys
 import time
 
 from engine import DEFAULT_VIEWS, Engine
 
 
-RATE = 82  # rows/s of the synthetic stream (~50M rows / 7 days)
+RATE = int(os.environ.get("FASTLOGS_LIVE_RATE", "82"))  # rows/s of the live synthetic stream (82 ~ 50M rows / 7 days)
 
 
 def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: int = 0, inc_hi: int = 0) -> None:

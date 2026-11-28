@@ -199,7 +199,18 @@ def live_ingest(period: float = 2.0) -> None:
         time.sleep(period)
 
 
+def warm_up() -> None:
+    """Touch the text index and marks of every part once, so the first user search is not the
+    one that pays for loading them (measured: seconds on large parts)."""
+    try:
+        eng.raw("SELECT count() FROM logs WHERE ts > now() - INTERVAL 30 DAY AND hasToken(message, 'warmup')", "Null")
+        eng.raw("SELECT count(), sum(duration_ms) FROM logs WHERE ts > now() - INTERVAL 1 DAY", "Null")
+    except Exception as e:  # warm-up is best effort
+        print("warm-up skipped:", str(e)[:200])
+
+
 if __name__ == "__main__":
+    threading.Thread(target=warm_up, daemon=True).start()
     if os.environ.get("FASTLOGS_LIVE", "1") != "0":
         threading.Thread(target=live_ingest, daemon=True).start()
     print(f"fastlogs UI  {BASE_URL}/\nfastlogs MCP {BASE_URL}/mcp")
