@@ -408,6 +408,51 @@ DuckDB is as fast or faster on small raw scans; ClickHouse wins where it matters
 (incrementally maintained rollups, text index) and is the one built for continuous concurrent ingest.
 Disk: DuckDB 1.75 GB, ClickHouse 2.01 GB including the text index.
 
+**1 billion rows** (34.7 GB on disk, seeded in 29 min at 0.58 M rows/s; same year-long shape as the 300 M set):
+
+| | 300 M | 1 B |
+|---|---:|---:|
+| 1-hour window anywhere in the year, cold | 7–73 ms | 12–96 ms |
+| Rollup count / rate graphs over a year | 11–29 ms | 10–32 ms |
+| p95 / p99 graphs from the rollup, year | ~0.43 s | ~0.6 s |
+| Search: first 100 lines, common word, year | 39 ms | 24 ms |
+| Search: count all hits for a word, year | 0.55 s | 1.4–1.6 s |
+| Search: count all hits for a phrase, year | 1.25 s | **> 5 s cap (failed)** |
+| "timeout" mentions graph (raw + text index), year | 0.37 s | 1.14 s |
+| p95 by host (raw scan), year | 2.8 s | **8.6 s** |
+| 10-graph dashboard, year | 4.1 s | 11.7 s (8.6 s is the one un-rolled-up graph) |
+
+Rollup-backed and time-bounded queries did not move; anything that scans raw rows grew ~3.1× for
+3.3× the data, i.e. linearly.
+
+**Real ClickHouse server and fan-out across shards.** Installed the official ClickHouse 26.11 package
+and ran the POC against it over HTTP (`FASTLOGS_CLICKHOUSE_URL`), first as one server, then as a
+3-shard cluster on this machine (`cluster/make_cluster.py`: local tables and rollups on every shard,
+Distributed tables on top, rows spread with `rand()`). Same 100 M rows in each:
+
+| | Single server | 3-shard cluster |
+|---|---:|---:|
+| SPL correctness suite | 73 / 73 | 73 / 73 |
+| Rows per shard | — | 33.3 M each, rollups built on each shard |
+| Ingest | 0.58 M rows/s | 1.19 M rows/s |
+| 26 benchmark queries, p50 | 6–160 ms | 11–229 ms |
+| Typical query (e.g. errors by service, 24 h) | 10 ms | 19 ms |
+| Search, 30 days: first lines / timeline | ≤ 273 ms / ≤ 593 ms | ≤ 432 ms / ≤ 820 ms |
+| Load test, 16 clients: queries/s, p95 | 203, 128 ms | 87, 327 ms |
+| Load test, 64 clients: queries/s, p95 | 190, 500 ms | 88, 1 228 ms |
+
+- **Fan-out is correct**: every query the POC generates (rollup routing with raw edge buckets, window
+  functions, GROUPING SETS, `LIMIT BY`, text search) returns the same results through Distributed tables.
+- **The real server handles concurrency far better than the embedded engine**: ~200 queries/s versus
+  ~80, and p95 0.5 s at 64 clients versus 0.94 s.
+- **On one machine, sharding costs rather than helps**: three servers share the same 4 cores, so each
+  query pays a scatter-gather overhead (+5–10 ms on small queries) and throughput halves. The point of
+  shards is separate machines; that speed-up is not measured here.
+- **A shard going down fails loudly**: queries returned an error naming the unreachable shard in
+  17–50 ms rather than partial results, and worked again once it was restarted.
+- Not covered: replicas and ClickHouse Keeper (so no failover), shards on separate hosts, and a
+  read-only database user (the POC still connects as the default user).
+
 **UI and MCP.** `ui_test`-style click-through in headless Chromium: 10/10 (run with Ctrl+Enter,
 presets, custom range, save, copy link and reopen, `?view=`, chart type, error display, delete,
 phone width). The official MCP Python SDK client connected, listed the 8 tools and called each.
@@ -419,10 +464,9 @@ charts routed to them returned wrong (empty) results; empty rollups are now back
 lists were auto-drawn as a line chart; 3 px horizontal overflow at phone width; full-range
 `timechart` scanning raw rows (now rollup-routed).
 
-**Still not tested:** a real ClickHouse server or cluster (the binary could not be run in this
-sandbox — chDB is the same engine, but server-side merges, replication and concurrency are not
-covered); Elasticsearch / Loki / Splunk itself; billions of rows; real multi-user traffic; Claude
-Code as the MCP client.
+**Still not tested:** replication and failover (replicas, ClickHouse Keeper); shards on separate
+machines; more than 1 billion rows; Elasticsearch / Loki / Splunk itself; real multi-user traffic;
+Claude Code as the MCP client; the Claude path of the plain-English box against the real API.
 
 ## Run
 
@@ -474,6 +518,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator
+- `cluster/make_cluster.py` — local real-ClickHouse server or shard cluster for fan-out tests
 - `bench.py` — latency benchmark; `bench_search.py` — log search; `bench_dashboard.py` — 10 graphs over long ranges; `bench_old.py` — old 1-hour windows; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
 - `test_real_logs.py`, `load_hdfs.py` — real-log checks (datasets from loghub, not included)
 - `web/index.html` — dependency-free UI (SVG charts)

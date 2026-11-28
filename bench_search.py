@@ -8,7 +8,7 @@ import json
 import statistics
 import time
 
-from engine import Engine
+from engine import Engine  # noqa: E402
 
 eng = Engine()
 st = eng.stats()["tables"]["logs"]
@@ -46,8 +46,12 @@ for rname, span in RANGES:
     print(f"=== last {rname}")
     print(f"    {'search':20} {'hits':>13} {'first 100 lines':>16} {'timeline+filters':>17} {'next page':>10}")
     for name, q in SEARCHES:
-        lm, r = med(lambda: eng.search(q, f, end, parts=("lines",)))
-        am, a = med(lambda: eng.search(q, f, end, parts=("histogram", "facets")))
+        try:
+            lm, r = med(lambda: eng.search(q, f, end, parts=("lines",)))
+            am, a = med(lambda: eng.search(q, f, end, parts=("histogram", "facets")))
+        except Exception as e:   # e.g. the 5 s query cap
+            print(f"    {name:20} FAILED: {str(e)[:70]}")
+            continue
         rows = r["lines"]["rows"]
         pm = None
         if r["lines"]["has_more"]:
