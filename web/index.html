@@ -97,7 +97,8 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
       <input id="viewName" placeholder="view name" style="width:170px" aria-label="view name">
       <button class="ghost" id="save">Save view</button>
     </div>
-    <textarea id="sql" spellcheck="false" aria-label="SQL"></textarea>
+    <textarea id="sql" spellcheck="false" aria-label="SPL or SQL query" placeholder="Splunk SPL:  level=ERROR timeout | timechart span=1m count by service
+…or ClickHouse SQL:  SELECT … FROM logs WHERE $__timeFilter(ts)"></textarea>
     <div class="bar" style="margin:10px 0 0">
       <button class="primary" id="run">Run ⌘/Ctrl+Enter</button>
       <button class="ghost" id="share">Copy link</button>
@@ -107,7 +108,8 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
     <div class="err" id="err"></div>
     <div id="chart"></div>
     <div class="tablewrap" id="tablewrap" hidden><table id="table"></table></div>
-    <details><summary>Schema &amp; macros</summary><pre id="schema"></pre></details>
+    <details id="gen" hidden><summary>Generated SQL (from SPL)</summary><pre id="gensql"></pre></details>
+    <details><summary>Schema, SPL commands &amp; macros</summary><pre id="schema"></pre></details>
   </main>
 </div>
 <script>
@@ -218,13 +220,15 @@ async function run() {
   const body = { sql: $('sql').value, from: $('from').value, to: $('to').value };
   let res;
   try { res = await api('/api/query', { body }); }
-  catch (e) { $('err').textContent = e.message; $('chart').innerHTML = ''; $('tablewrap').hidden = true; $('stats').innerHTML = ''; return; }
+  catch (e) { $('err').textContent = e.message; $('chart').innerHTML = ''; $('gen').hidden = true; $('tablewrap').hidden = true; $('stats').innerHTML = ''; return; }
   const rt = performance.now() - t0, s = res.stats, sh = shape(res);
   $('stats').innerHTML = `<span><b>${s.engine_ms.toFixed(1)} ms</b>engine</span><span><b>${rt.toFixed(0)} ms</b>round trip</span>` +
     `<span><b>${fmtN(s.rows_read)}</b>rows scanned</span><span><b>${fmtBytes(s.bytes_read)}</b>read</span>` +
-    `<span><b>${res.rows.length}${res.truncated ? '+' : ''}</b>rows returned</span><span><b>${res.range.interval_s}s</b>bucket</span>`;
+    `<span><b>${res.rows.length}${res.truncated ? '+' : ''}</b>rows returned</span><span><b>${res.lang.toUpperCase()}</b>query</span>`;
+  $('gen').hidden = res.lang !== 'spl'; $('gensql').textContent = res.sql;
   let mode = $('chartType').value;
-  if (mode === 'auto') mode = sh.ti >= 0 && sh.nums.length ? 'line' : sh.strs.length && sh.nums.length && res.rows.length <= 50 ? 'bar' : 'table';
+  const events = sh.strs.length > 2 || sh.cols.some(c => c.name === 'message' || c.name === 'trace_id');   // raw log lines, not a series
+  if (mode === 'auto') mode = events ? 'table' : sh.ti >= 0 && sh.nums.length ? 'line' : sh.strs.length && sh.nums.length && res.rows.length <= 50 ? 'bar' : 'table';
   if (mode === 'line' && !(sh.ti >= 0 && sh.nums.length)) mode = 'table';
   if (mode === 'bar' && !sh.nums.length) mode = 'table';
   $('chart').innerHTML = '';

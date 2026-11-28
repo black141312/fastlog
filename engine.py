@@ -16,6 +16,8 @@ from pathlib import Path
 
 from chdb import session
 
+from spl import SplError, compile_spl, is_spl
+
 HERE = Path(__file__).parent
 DATA_DIR = Path(os.environ.get("FASTLOGS_DATA", HERE / "data"))
 
@@ -32,7 +34,7 @@ SCHEMA = [
         duration_ms UInt32 CODEC(T64, ZSTD(1)),
         trace_id    String CODEC(ZSTD(1)),
         message     String CODEC(ZSTD(3)),
-        INDEX idx_message message TYPE text(tokenizer = 'splitByNonAlpha')
+        INDEX idx_message message TYPE text(tokenizer = 'splitByNonAlpha', preprocessor = lower(message))
     )
     ENGINE = MergeTree
     PARTITION BY toDate(ts)
@@ -72,7 +74,7 @@ Tables (ClickHouse SQL dialect):
 logs  -- raw events, ORDER BY (service, level, ts), partitioned by day
   ts DateTime64(3,'UTC'), service, level (DEBUG|INFO|WARN|ERROR), host,
   status UInt16, duration_ms UInt32, trace_id String, message String
-  full-text: hasToken(message, 'word') uses the inverted index
+  full-text: hasToken(message, 'word') uses the inverted index (case-insensitive; pass the word in lower case)
 
 logs_1m  -- 1-minute rollup (use for ranges > ~1h; far fewer rows)
   minute DateTime, service, level,
@@ -84,6 +86,16 @@ Macros (expanded server-side from the from/to arguments):
   $__bucket(col)      -> toStartOfInterval(col, INTERVAL <auto> second)
   $__interval         -> auto bucket width in seconds (~300 points over the range)
   $__from / $__to     -> range bounds as DateTime64 expressions
+
+Splunk SPL is accepted anywhere SQL is (anything not starting with SELECT/WITH), e.g.
+  level=ERROR timeout | timechart span=1m count by service
+  service=payments | stats count, p95(duration_ms) AS p95 by host | sort -p95
+  "GET /api/v1/orders" bytes>10000 | top limit=5 user     (user=, bytes= extracted from the message)
+  earliest=-30m status>=500 | rex "calling (?<dep>\\S+)" | stats count by dep
+Fields: _time, service, level, host, status, duration_ms, trace_id, message (_raw); any other
+name is extracted from key=value pairs in the message. Commands: search where eval stats chart
+timechart top rare head tail sort reverse table fields rename dedup rex regex bin eventstats
+streamstats fillnull. No subsearches, joins, lookups or transaction.
 
 Charting convention: first DateTime column = x axis, String columns = series,
 numeric columns = values. No time column + one String column = bar chart.
@@ -174,11 +186,20 @@ class Engine:
               max_seconds: float = 5.0) -> dict:
         t0 = time.perf_counter()
         sql = sql.strip().rstrip(";").strip()
-        if not re.match(r"(?is)^(select|with)\b", sql):
-            raise QueryError("only SELECT / WITH queries are allowed")
-        if ";" in sql:
+        lang = "spl" if is_spl(sql) else "sql"
+        if not sql:
+            raise QueryError("empty query")
+        if lang == "spl":
+            # The translator only emits SELECTs; user text lands in quoted literals/identifiers.
+            try:
+                c = compile_spl(sql)
+            except SplError as e:
+                raise QueryError(f"SPL: {e}") from None
+            sql = c["sql"]
+            time_from, time_to = c["time_from"] or time_from, c["time_to"] or time_to
+        elif ";" in sql:
             raise QueryError("one statement only")
-        if _FORBIDDEN_KW.search(sql) or _FORBIDDEN_FN.search(sql):
+        elif _FORBIDDEN_KW.search(sql) or _FORBIDDEN_FN.search(sql):
             raise QueryError("FORMAT / SETTINGS / external table functions are not allowed")
         if "$__timeFilter(" not in sql:
             raise QueryError(
@@ -207,6 +228,7 @@ class Engine:
             "columns": body.get("meta", []),
             "rows": rows[:limit],
             "truncated": truncated,
+            "lang": lang,
             "range": rng,
             "stats": {
                 "engine_ms": round(st.get("elapsed", 0) * 1000, 2),
@@ -225,7 +247,7 @@ class Engine:
         if level:
             cond.append(f"level = {q(level.upper())}")
         for tok in re.findall(r"[A-Za-z0-9]+", text or "")[:8]:
-            cond.append(f"hasToken(message, {q(tok)})")
+            cond.append(f"hasToken(message, {q(tok.lower())})")
         return (
             "SELECT ts, service, level, host, status, duration_ms, trace_id, message\n"
             f"FROM logs\nWHERE {' AND '.join(cond)}\nORDER BY ts DESC\nLIMIT {max(1, min(int(limit), 1000))}"
@@ -317,5 +339,7 @@ DEFAULT_VIEWS = [
     ("5xx error rate by service", "SELECT $__bucket(minute) AS t, service,\n       round(100 * sum(errors_5xx) / sum(count), 2) AS error_rate_pct\nFROM logs_1m\nWHERE $__timeFilter(minute)\nGROUP BY t, service\nORDER BY t, service", "line", "now-6h"),
     ("p95 latency by service", "SELECT $__bucket(minute) AS t, service,\n       round(quantilesTDigestMerge(0.5, 0.95, 0.99)(duration_q)[2], 1) AS p95_ms\nFROM logs_1m\nWHERE $__timeFilter(minute)\nGROUP BY t, service\nORDER BY t, service", "line", "now-6h"),
     ("Top error services (raw scan)", "SELECT service, count() AS errors\nFROM logs\nWHERE $__timeFilter(ts) AND level = 'ERROR'\nGROUP BY service\nORDER BY errors DESC", "bar", "now-1h"),
+    ("SPL: errors by dependency", 'earliest=-1h level=ERROR | rex "(?:calling|to|writing|for) (?<dep>[a-z-]+) after" | stats count, avg(duration_ms) AS avg_ms by dep | sort -count', "bar", "now-1h"),
+    ("SPL: 5xx per minute by service", "status>=500 | timechart span=1m count by service", "line", "now-1h"),
     ("Search: timeout errors", "SELECT ts, service, host, status, duration_ms, message\nFROM logs\nWHERE $__timeFilter(ts) AND hasToken(message, 'timeout')\nORDER BY ts DESC\nLIMIT 200", "table", "now-1h"),
 ]

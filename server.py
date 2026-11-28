@@ -31,7 +31,8 @@ mcp = MCPServer(
     "fastlogs",
     instructions=(
         "Sub-second log analytics over ClickHouse. Every query needs a time range (from/to, e.g. "
-        "'now-15m'..'now'). Prefer `timeseries` and `search_logs`; use `query_logs` for custom SQL "
+        "'now-15m'..'now'). Prefer `timeseries` and `search_logs`; use `splunk_search` for Splunk SPL "
+        "(search terms | stats | timechart | eval | rex ...) and `query_logs` for custom SQL "
         "(call `describe_schema` first). Each result includes chart_url: a link that opens the "
         "same query as a graph; `save_view` persists it."
     ),
@@ -94,6 +95,15 @@ def search_logs(text: str = "", service: str = "", level: str = "", time_from: s
     (case-sensitive) served by the full-text index; service/level are exact filters."""
     sql = eng.search_sql(text, service, level, limit)
     return _compact(eng.query(sql, time_from, time_to), sql, time_from, time_to, limit, "table")
+
+
+@tool
+def splunk_search(query: str, time_from: str = "now-1h", time_to: str = "now", max_rows: int = 100) -> dict:
+    """Run a Splunk SPL search, translated to ClickHouse SQL on the fly. Examples:
+    `level=ERROR timeout | stats count by service`, `status>=500 | timechart span=1m count by service`,
+    `"connection refused" | rex "to (?<dep>\\S+)" | top dep`. earliest=/latest= inside the query
+    override time_from/time_to. See describe_schema for fields and the supported command list."""
+    return _compact(eng.query(query, time_from, time_to), query, time_from, time_to, max_rows)
 
 
 @tool

@@ -5,6 +5,41 @@ MCP client (Claude Code, etc.). Self-contained; nothing here touches the rest of
 
 ![UI](docs/screenshot.png)
 
+## Splunk search (SPL)
+
+Type Splunk SPL instead of SQL anywhere (UI, saved views, MCP `splunk_search`). `spl.py` translates
+it to one ClickHouse query — each pipe stage becomes a nested SELECT — so it runs at the same speed.
+Anything not starting with `SELECT`/`WITH` is treated as SPL; the UI shows the generated SQL.
+
+![SPL](docs/screenshot-spl.png)
+
+```
+error timeout                                             # bare terms, case-insensitive, text index
+level=ERROR "connection refused" host=payments-* NOT service=auth
+earliest=-30m@m status>=500 service IN (payments, orders) | head 20
+status>=500 | timechart span=1m count by service
+| stats count, dc(host), avg(duration_ms) AS avg_ms, p95(duration_ms) by service, level
+level=ERROR | rex "(?<dep>postgres|redis|kafka) after (?<ms>\d+)ms" | stats count, avg(ms) by dep | sort -count
+bytes>19000 | top limit=5 user by service                 # user=, bytes= auto-extracted from the message
+| eval slow=if(duration_ms>500,1,0) | stats sum(slow) AS slow, count AS n by service | eval pct=round(100*slow/n,2) | where pct>1
+| stats count by service | eventstats sum(count) AS total | eval share=round(100*count/total,1)
+```
+
+**Supported**
+
+- Search: terms, `"phrases"`, `*` wildcards, `field=value`, `!= < > <= >=`, `IN (...)`, `AND / OR / NOT`, parentheses, `earliest=` / `latest=` (relative, `@s/@m/@h/@d` snap, epoch, `MM/DD/YYYY:HH:MM:SS`).
+- Fields: `_time, service, level, host, status, duration_ms, trace_id, message` (`_raw`). Any other name is extracted at search time from `key=value` in the message, like Splunk's field discovery.
+- Commands: `search where eval stats chart timechart top rare head tail sort reverse table fields rename dedup rex regex bin/bucket eventstats streamstats fillnull`.
+- Stats functions: `count, count(eval(...)), dc, estdc, sum, avg, min, max, median, mode, range, stdev, var, perc<N>/p<N>, first, last, earliest, latest, values, list`.
+- Eval functions: `if case coalesce nullif isnull isnotnull len lower upper trim substr replace match like tostring tonumber round floor ceil abs sqrt pow exp ln log min max strftime now time random md5 sha1 sha256 urldecode cidrmatch split mvindex mvcount mvjoin`.
+
+**Not supported (this is a core subset, not all of SPL)**
+
+- Subsearches `[...]`, `join`, `append`, `lookup`/`inputlookup`, `transaction`, `spath`, `mvexpand`, `xyseries`/`untable`, `addtotals`, `tstats`, `map`, macros, data models, `rex mode=sed`. They raise a clear error rather than returning wrong results.
+- Known differences: `chart`/`timechart ... by` return long format (one row per group) rather than pivoted columns — the UI still draws one line per group; events default to newest 1000; field *values* in `field=value` are case-sensitive (level is upper-cased for you); wildcards in bare terms match substrings; `timechart` always scans raw logs (no automatic rollup yet).
+
+`python test_spl.py` runs 62 checks: 48 SPL queries execute, 8 are compared row-for-row with hand-written SQL, 6 unsupported constructs are rejected.
+
 ## Verdict: ClickHouse
 
 | Need | Why ClickHouse fits |
@@ -69,7 +104,20 @@ Three things do the work for speed:
 | text search, rare token | 7 d | 58 | 73 | 5.1 M |
 | latest 100 lines, one service | 15 m | 10 | 10 | 115 k |
 
-MCP tool calls over HTTP measured 10–35 ms round trip. Ingest (synthetic, generated in-engine,
+SPL queries on the same data (translated on the fly):
+
+| SPL | Range | p50 ms | max ms | Rows scanned |
+|---|---|---:|---:|---:|
+| `error timeout` | 1 h | 16 | 20 | 721 k |
+| `level=ERROR \| stats count by service` | 24 h | 10 | 11 | 680 k |
+| `status>=500 \| timechart count by service` | 24 h | 15 | 17 | 7.2 M |
+| `\| timechart span=1h count by level` (full scan) | 7 d | 311 | 318 | 50 M |
+| `\| stats count, p95(duration_ms) by host` | 24 h | 48 | 66 | 7.2 M |
+| `bytes>19000 \| stats ... by service` (extracted field) | 1 h | 46 | 72 | 589 k |
+| `user=42 \| head 20` (extracted field) | 7 d | 398 | 424 | 20.5 M |
+| `level=ERROR \| rex ... \| stats count, avg(ms) by dep` | 24 h | 69 | 76 | 680 k |
+
+MCP tool calls over HTTP measured 10–50 ms round trip. Ingest (synthetic, generated in-engine,
 including the text index and rollup): ~0.58 M rows/s.
 
 Caveats: data is synthetic (low-entropy messages; real logs compress differently — here only 2.9×
@@ -92,7 +140,7 @@ about 2 h before seeding — visible in the "5xx error rate" and "p95 latency" v
 
 ### UI
 
-Type SQL, pick a range (presets or `now-6h`, ISO, epoch), Ctrl/⌘+Enter. Chart type is inferred:
+Type SPL or SQL, pick a range (presets or `now-6h`, ISO, epoch), Ctrl/⌘+Enter. Chart type is inferred:
 first DateTime column = x, String columns = series, numeric columns = values; no time column →
 bar; otherwise table. "Save view" stores SQL + range + chart type; "Copy link" gives a shareable
 URL with the query encoded in it.
@@ -109,6 +157,7 @@ claude mcp add --transport http fastlogs http://127.0.0.1:8765/mcp
 |---|---|
 | `timeseries` | metric (count, errors, error_rate_pct, avg/p50/p95/p99 duration) by service/level over a range |
 | `search_logs` | newest-first lines, token search + service/level filters |
+| `splunk_search` | Splunk SPL query, translated to SQL |
 | `query_logs` | arbitrary read-only SQL (time filter enforced) |
 | `describe_schema` | tables, columns, macros |
 | `save_view` / `list_views` / `run_view` | saved analytical views |
@@ -119,6 +168,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 ## Files
 
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)
+- `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator
 - `bench.py` — latency benchmark
@@ -130,6 +180,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - Ingest via OTel Collector or Vector (`clickhouseexporter`) with batching/async inserts; Kafka if bursts need buffering.
 - Dynamic attributes: add a `JSON`/`Map` column for arbitrary fields; more rollups (per host, per status) as query patterns emerge.
 - Retention: `TTL ts + INTERVAL 30 DAY`, tiered storage to S3.
-- `hasToken` is case-sensitive, whole-token; add a lowercasing preprocessor or ngram index for substring search.
+- More SPL: `spath`/JSON fields, `transaction`, `join`/subsearches, `lookup`; route simple `timechart`/`stats` to the rollup table; pivoted `chart` output.
+- Text search is whole-token (case-insensitive); add an ngram index for fast substring/wildcard search.
 - Server-rendered PNG charts so MCP clients can show the graph inline rather than via link.
 - Alerts on saved views.
