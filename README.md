@@ -74,7 +74,7 @@ bytes>19000 | top limit=5 user by service                 # user=, bytes= auto-e
 - Subsearches `[...]`, `join`, `append`, `lookup`/`inputlookup`, `transaction`, `spath`, `mvexpand`, `xyseries`/`untable`, `addtotals`, `tstats`, `map`, macros, data models, `rex mode=sed`. They raise a clear error rather than returning wrong results.
 - Known differences: `chart`/`timechart ... by` return long format (one row per group) rather than pivoted columns — the UI still draws one line per group; events default to newest 1000; field *values* in `field=value` are case-sensitive (level is upper-cased for you); wildcards in bare terms match substrings; only `count`/`sum`/`avg(duration_ms)` by service/level are rollup-routed; other aggregations scan raw rows.
 
-`python test_spl.py` runs 70 checks: 50 SPL queries execute, 13 are compared row-for-row with hand-written SQL, 7 unsupported constructs are rejected.
+`python test_spl.py` runs 73 checks: 50 SPL queries execute, 16 are compared row-for-row with hand-written SQL, 7 unsupported constructs are rejected.
 
 ## Verdict: ClickHouse
 
@@ -104,6 +104,7 @@ ClickHouse is also what most of the newer observability stacks are built on (Sig
                                                logs      raw, ORDER BY (service, level, ts), PARTITION BY day,
                                                          text index on message
                                                logs_1m   1-minute rollup, kept current by a materialized view
+                                               logs_1h   hourly rollup by service/level; logs_1h_dims hourly by service/host/status
                                                                              │
                                                        fastlogs query layer  (this POC: engine.py)
                                                        • every query must carry $__timeFilter → bounded scan
@@ -194,6 +195,33 @@ back (42 ms). Use absolute times anywhere: `2026-09-14 03:30:00`, ISO-8601, epoc
 `earliest="09/14/2026:03:30:00"`. What does get slower with retention is a *long* range over raw
 rows (e.g. `p95 by service` over 30 days scans 100 M rows: ~0.5 s here); rollup-eligible charts stay fast (90-day daily chart: 78 ms).
 The very first query after the process starts took ~0.9 s on this dataset; later ones 7–13 ms.
+
+**A 10-graph dashboard over 7 days, 90 days and 1 year** (`bench_dashboard.py`, 300 M rows over 365
+days; each graph is a different parameter; times are per graph when run alone, warm):
+
+| Graph | Reads | 7 days | 90 days | 1 year |
+|---|---|---:|---:|---:|
+| log volume by level | rollup | 15 ms | 15 ms | 16 ms |
+| error rate % by service | rollup | 5 ms | 8 ms | 11 ms |
+| p95 latency by service | rollup | 80 ms | 158 ms | 437 ms |
+| p99 latency, all services | rollup | 62 ms | 154 ms | 432 ms |
+| avg latency by service | rollup | 18 ms | 17 ms | 20 ms |
+| 5xx count by service | rollup | 16 ms | 18 ms | 25 ms |
+| requests by status code | rollup | 17 ms | 18 ms | 29 ms |
+| errors by host (one service) | rollup | 14 ms | 14 ms | 18 ms |
+| p95 latency by host | **raw** | 91 ms | 715 ms | **2 794 ms** |
+| "timeout" mentions over time | **raw** + text index | 27 ms | 106 ms | 366 ms |
+| **All 10 fired at once (wall clock)** | | **0.35 s** | **1.25 s** | **4.1 s** |
+
+A graph that reads a rollup costs about the same at a year as at a week, because the hourly
+tables hold 0.28 M and 2.9 M rows instead of 300 M. A graph on something no rollup covers (here:
+a percentile by host) scans every raw row and grows with the range. So the rule for long ranges is
+that every parameter you chart must be in a rollup; adding one is a table plus a materialized view.
+Queries queue behind each other on this 4-core box, so the dashboard total is roughly the sum of
+its graphs; the two percentile-over-rollup graphs and the one raw graph are 3.7 s of the 4.1 s.
+Caveats: 300 M rows per year is small (0.8 M/day), so rollups stay tiny here — at real volume
+their size depends on the number of distinct service/host/status combinations, not on log volume;
+results above 5000 points are cut (the by-host graph hit that cap).
 
 **Rollup routing (added because of the 300 M result).** `<service/level filters> | timechart|stats
 count / sum(duration_ms) / avg(duration_ms) [by service|level]` is answered from `logs_1m` for whole
@@ -305,7 +333,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator
-- `bench.py` — latency benchmark; `bench_old.py` — old 1-hour windows; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
+- `bench.py` — latency benchmark; `bench_dashboard.py` — 10 graphs over long ranges; `bench_old.py` — old 1-hour windows; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
 - `test_real_logs.py`, `load_hdfs.py` — real-log checks (datasets from loghub, not included)
 - `web/index.html` — dependency-free UI (SVG charts)
 
