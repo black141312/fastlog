@@ -31,7 +31,9 @@ mcp = MCPServer(
     "fastlogs",
     instructions=(
         "Sub-second log analytics over ClickHouse. Every query needs a time range (from/to, e.g. "
-        "'now-15m'..'now'). Prefer `timeseries` and `search_logs`; use `splunk_search` for Splunk SPL "
+        "'now-15m'..'now'). For debugging start with `diagnose` (what is failing, since when, top error "
+        "patterns), then `find_errors` / `log_patterns` (auto-grouped message templates) and `log_context` "
+        "(lines around a failure). Use `timeseries` and `search_logs` for charts and lookups, `splunk_search` for Splunk SPL "
         "(search terms | stats | timechart | eval | rex ...) and `query_logs` for custom SQL "
         "(call `describe_schema` first). Each result includes chart_url: a link that opens the "
         "same query as a graph; `save_view` persists it."
@@ -95,6 +97,46 @@ def search_logs(text: str = "", service: str = "", level: str = "", time_from: s
     (case-sensitive) served by the full-text index; service/level are exact filters."""
     sql = eng.search_sql(text, service, level, limit)
     return _compact(eng.query(sql, time_from, time_to), sql, time_from, time_to, limit, "table")
+
+
+@tool
+def diagnose(time_from: str = "now-1h", time_to: str = "now", service: str = "") -> dict:
+    """START HERE when asked "what's wrong / why is X failing / any errors?". One call returns: which
+    services are erroring above their baseline (previous equal-length period), when the spike started
+    and ended, the top error message patterns in that window (auto-grouped, no regex needed) with a
+    sample line, host and trace id, plus latency vs baseline. Optionally limit to one service."""
+    return eng.diagnose(time_from, time_to, service)
+
+
+@tool
+def find_errors(time_from: str = "now-1h", time_to: str = "now", service: str = "", search: str = "",
+                limit: int = 15) -> dict:
+    """All errors (level ERROR/FATAL or status>=500) in a time range, auto-grouped into message patterns
+    (numbers and ids masked as <*>), with count, first/last seen, a sample line, and change versus the
+    previous period ("new" = never seen before it). `service` narrows to one service (the equivalent of
+    a Splunk index/sourcetype here); `search` adds plain search terms, e.g. `timeout` or `host=web-3`."""
+    return eng.find_errors(time_from, time_to, service, search, limit)
+
+
+@tool
+def log_patterns(search: str = "", time_from: str = "now-1h", time_to: str = "now", by_service: bool = True,
+                 limit: int = 20) -> dict:
+    """Group ANY log lines matching `search` (search terms like `level=WARN retry` or `"connection
+    refused"`; empty = everything) into message patterns with counts and change vs the previous period.
+    Use to see what kinds of messages exist without reading thousands of lines."""
+    Engine._terms("", search)
+    return {"patterns": eng.patterns(search, time_from, time_to, by_service, limit)}
+
+
+@tool
+def log_context(at: str = "", host: str = "", service: str = "", trace_id: str = "", before_s: int = 30,
+                after_s: int = 30, limit: int = 200) -> dict:
+    """The lines AROUND a failure, oldest first: everything on `host` (and/or `service`) from before_s
+    seconds before `at` to after_s seconds after it. `at` is a timestamp such as the last_seen value
+    from find_errors/diagnose. Or pass `trace_id` alone to get every line of one request/trace."""
+    r = eng.context(at, host, service, trace_id, before_s, after_s, limit)
+    return {"columns": [c["name"] for c in r["columns"]], "rows": r["rows"], "row_count": len(r["rows"]),
+            "truncated": r["truncated"], "stats": r["stats"]}
 
 
 @tool

@@ -5,6 +5,42 @@ MCP client (Claude Code, etc.). Self-contained; nothing here touches the rest of
 
 ![UI](docs/screenshot.png)
 
+## Debugging through Claude (MCP)
+
+The point: nobody writes patterns or searches by hand. With the MCP server connected, ask Claude
+"what's failing?" and it works through four tools, each one query-backed and sub-second:
+
+| Tool | What it answers |
+|---|---|
+| `diagnose` | Which services are erroring above baseline, when the spike started and ended, the top error patterns in that window, latency then vs normal. Start here. |
+| `find_errors` | Every error (level ERROR/FATAL or status ≥ 500) in a range, auto-grouped into message patterns, with counts, first/last seen, a sample line, and change vs the previous period (`new` = not seen before). Narrow by `service` (the equivalent of a Splunk index here) or search terms. |
+| `log_patterns` | The same grouping for any lines (`level=WARN retry`, `"connection refused"`, or everything). |
+| `log_context` | The lines around a failure on that host/service (± seconds), or every line of one trace id. |
+
+Patterns are built automatically by masking numbers, IPs and ids in each message
+(`upstream timeout calling stripe-api after <*>ms retry=<*>`), so new error types show up without
+anyone defining them. The same grouping is available in SPL: `level=ERROR | patterns by service`.
+
+Measured on the planted incident (payments, 20 minutes of 5xx + latency), via a real MCP client
+(`test_mcp_debug.py`):
+
+```
+diagnose(time_from="now-6h")                                   53 ms
+  -> payments: error rate peaked at 51.1% (typical minute 1.67%) between 03:40:00 and 04:01:00 UTC,
+     avg latency 391.9 ms then vs 44.5 ms baseline; top pattern: upstream timeout calling stripe-api ...
+find_errors(service="payments", <spike window>)                52 ms   3440 errors, patterns 14x-27x up
+log_context(at="04:00:05.832", host="payments-3", before_s=20) 12 ms   20 surrounding lines
+```
+
+`diagnose` found the same incident on the 2 M, 50 M and 300 M row datasets (60–450 ms). A short
+spike is detected per minute, so it is caught even when the whole-range average barely moves.
+On the real HDFS logs, WARN lines collapse into 4 clear patterns in 150 ms.
+
+Limits: spike detection is a simple threshold (a minute with error rate > 3× and > 5 points above the
+typical minute), not a statistical model; pattern grouping is regex masking, so messages that differ
+in words (not numbers) stay separate; grouping *all* 11 M lines of a range takes ~2.5 s, so keep
+`log_patterns` to filtered searches or short ranges; trace context needs logs that share a trace id.
+
 ## Splunk search (SPL)
 
 Type Splunk SPL instead of SQL anywhere (UI, saved views, MCP `splunk_search`). `spl.py` translates
@@ -29,7 +65,7 @@ bytes>19000 | top limit=5 user by service                 # user=, bytes= auto-e
 
 - Search: terms, `"phrases"`, `*` wildcards, `field=value`, `!= < > <= >=`, `IN (...)`, `AND / OR / NOT`, parentheses, `earliest=` / `latest=` (relative, `@s/@m/@h/@d` snap, epoch, `MM/DD/YYYY:HH:MM:SS`).
 - Fields: `_time, service, level, host, status, duration_ms, trace_id, message` (`_raw`). Any other name is extracted at search time from `key=value` in the message, like Splunk's field discovery.
-- Commands: `search where eval stats chart timechart top rare head tail sort reverse table fields rename dedup rex regex bin/bucket eventstats streamstats fillnull`.
+- Commands: `search where eval stats chart timechart top rare head tail sort reverse table fields rename dedup rex regex bin/bucket eventstats streamstats fillnull patterns`.
 - Stats functions: `count, count(eval(...)), dc, estdc, sum, avg, min, max, median, mode, range, stdev, var, perc<N>/p<N>, first, last, earliest, latest, values, list`.
 - Eval functions: `if case coalesce nullif isnull isnotnull len lower upper trim substr replace match like tostring tonumber round floor ceil abs sqrt pow exp ln log min max strftime now time random md5 sha1 sha256 urldecode cidrmatch split mvindex mvcount mvjoin`.
 
@@ -38,7 +74,7 @@ bytes>19000 | top limit=5 user by service                 # user=, bytes= auto-e
 - Subsearches `[...]`, `join`, `append`, `lookup`/`inputlookup`, `transaction`, `spath`, `mvexpand`, `xyseries`/`untable`, `addtotals`, `tstats`, `map`, macros, data models, `rex mode=sed`. They raise a clear error rather than returning wrong results.
 - Known differences: `chart`/`timechart ... by` return long format (one row per group) rather than pivoted columns — the UI still draws one line per group; events default to newest 1000; field *values* in `field=value` are case-sensitive (level is upper-cased for you); wildcards in bare terms match substrings; only `count`/`sum`/`avg(duration_ms)` by service/level are rollup-routed; other aggregations scan raw rows.
 
-`python test_spl.py` runs 66 checks: 48 SPL queries execute, 12 are compared row-for-row with hand-written SQL, 6 unsupported constructs are rejected.
+`python test_spl.py` runs 70 checks: 50 SPL queries execute, 13 are compared row-for-row with hand-written SQL, 7 unsupported constructs are rejected.
 
 ## Verdict: ClickHouse
 
@@ -233,6 +269,7 @@ claude mcp add --transport http fastlogs http://127.0.0.1:8765/mcp
 
 | Tool | Purpose |
 |---|---|
+| `diagnose`, `find_errors`, `log_patterns`, `log_context` | debugging: see the section above |
 | `timeseries` | metric (count, errors, error_rate_pct, avg/p50/p95/p99 duration) by service/level over a range |
 | `search_logs` | newest-first lines, token search + service/level filters |
 | `splunk_search` | Splunk SPL query, translated to SQL |

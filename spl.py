@@ -26,6 +26,10 @@ UNITS = {"s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1, "m": 60, "min":
          "days": 86400, "w": 604800, "week": 604800, "weeks": 604800, "mon": 2592000, "month": 2592000}
 
 
+# Long hex ids and number runs (incl. IPs, versions, durations) become <*> when templating messages.
+PATTERN_MASK = r"(^|[_=:\s(\[,/])-?\d+(?:[.:]\d+)*|\b[0-9a-fA-F]{12,}\b|\d+(?:[.:]\d+)*"
+
+
 class SplError(ValueError):
     pass
 
@@ -980,6 +984,34 @@ class Compiler:
         if reps:
             self.wrap(f"* REPLACE ({', '.join(reps)})")
 
+    def c_patterns(self, rest):
+        """Group events by message template (numbers/ids masked) - no hand-written regex needed."""
+        p = Toks(lex_expr(rest))
+        limit, by = 20, []
+        while not p.done():
+            o = p.option("limit")
+            if o:
+                limit = max(1, min(int(o[1]), 500)) if o[1].isdigit() else limit
+            elif p.kw("BY"):
+                by = self.by_list(p, stop=("LIMIT",))
+            else:
+                raise SplError("patterns syntax: patterns [by field, ...] [limit=N]")
+        if "message" not in self.fields or "_time" not in self.fields:
+            raise SplError("patterns needs the raw events (message and _time)")
+        self.add_col("pattern", f"replaceRegexpAll(`message`, {q(PATTERN_MASK)}, '\\\\1<*>')", "str")
+        keys = by + ["pattern"]
+        extra = "".join(f", argMax({ident(f)}, `_time`) AS {ident('sample_' + f)}" for f in ("host", "trace_id")
+                        if f in self.fields and f not in by)
+        self.wrap(
+            ", ".join(ident(k) for k in keys) + ", count() AS `count`, min(`_time`) AS `first_seen`, "
+            "max(`_time`) AS `last_seen`, argMax(`message`, `_time`) AS `sample`" + extra,
+            f"GROUP BY {', '.join(ident(k) for k in keys)}\nORDER BY `count` DESC\nLIMIT {limit}")
+        self.fields = {**{k: self.fields[k] for k in keys}, "count": "num", "first_seen": "time", "last_seen": "time",
+                       "sample": "str", **({"sample_host": "str"} if "sample_host" in extra else {}),
+                       **({"sample_trace_id": "str"} if "sample_trace_id" in extra else {})}
+        self.raw_scope = self.events = False
+        self.order, self.limited = [("count", True)], True
+
     COMMANDS = {
         "search": c_search, "where": c_where, "eval": c_eval, "stats": c_stats, "chart": c_chart,
         "timechart": c_timechart, "top": c_top, "rare": lambda self, r: self.c_top(r, rare=True),
@@ -987,6 +1019,7 @@ class Compiler:
         "table": c_table, "fields": c_fields, "rename": c_rename, "dedup": c_dedup, "rex": c_rex,
         "regex": c_regex, "bin": c_bin, "bucket": c_bin, "eventstats": c_window,
         "streamstats": lambda self, r: self.c_window(r, stream=True), "fillnull": c_fillnull,
+        "patterns": c_patterns,
     }
 
     def try_rollup(self, name: str, rest: str) -> bool:

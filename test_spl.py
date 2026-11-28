@@ -7,6 +7,7 @@ import sys
 import time
 
 from engine import Engine, QueryError
+from spl import PATTERN_MASK, q
 
 eng = Engine()
 now = int(time.time())
@@ -58,6 +59,8 @@ RUNS = [
     "| stats avg(duration_ms) AS a by host | streamstats window=3 avg(a) AS smooth",
     "| tail 3",
     "| stats count by service | sort -count | reverse | head 2",
+    "level=ERROR | patterns",
+    "level=WARN host=auth-* | patterns by service limit=5 | where count > 1 | table service pattern count sample",
     "retry=3 | stats count by retry",
     "| stats count by retry | fillnull value=none | sort -count",
     "| eval is_err=if(status>=500,1,0) | stats sum(is_err) AS errors, count AS total by service | eval rate=round(100*errors/total,2) | where rate > 1 | sort -rate",
@@ -76,6 +79,8 @@ EQUIV = [
      "SELECT toStartOfInterval(ts, INTERVAL 600 second) t, level, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t, level ORDER BY t, level"),
     ("| timechart span=1m count by level",   # > 1000 rows: aggregates must never be truncated
      "SELECT toStartOfInterval(ts, INTERVAL 60 second) t, level, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t, level ORDER BY t, level"),
+    ("level=ERROR service=orders | patterns limit=3 | fields pattern, count",
+     f"SELECT replaceRegexpAll(message, {q(PATTERN_MASK)}, '\\\\1<*>') p, count() c FROM logs WHERE $__timeFilter(ts) AND level='ERROR' AND service='orders' GROUP BY p ORDER BY c DESC LIMIT 3"),
     # rollup-routed (logs_1m + raw edge minutes) must equal a raw scan exactly
     ("| stats count, sum(duration_ms) AS s by service, level",
      "SELECT service, level, count(), sum(duration_ms) FROM logs WHERE $__timeFilter(ts) GROUP BY service, level ORDER BY service, level"),
@@ -91,7 +96,7 @@ EQUIV = [
      "SELECT level, uniqExact(trace_id) FROM logs WHERE $__timeFilter(ts) AND duration_ms>2000 GROUP BY level ORDER BY level"),
 ]
 
-REJECT = ["| transaction trace_id", "error [search level=ERROR | fields host]", "| eval x=nosuchfn(1)",
+REJECT = ["| stats count by service | patterns", "| transaction trace_id", "error [search level=ERROR | fields host]", "| eval x=nosuchfn(1)",
           "| stats count by service | where nosuchfield > 1", "| stats avg()", '| rex "no groups"']
 
 fails = 0

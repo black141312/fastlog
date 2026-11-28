@@ -95,7 +95,7 @@ Splunk SPL is accepted anywhere SQL is (anything not starting with SELECT/WITH),
 Fields: _time, service, level, host, status, duration_ms, trace_id, message (_raw); any other
 name is extracted from key=value pairs in the message. Commands: search where eval stats chart
 timechart top rare head tail sort reverse table fields rename dedup rex regex bin eventstats
-streamstats fillnull. No subsearches, joins, lookups or transaction.
+streamstats fillnull patterns (`level=ERROR | patterns by service` groups messages into templates). No subsearches, joins, lookups or transaction.
 
 Charting convention: first DateTime column = x axis, String columns = series,
 numeric columns = values. No time column + one String column = bar chart.
@@ -301,6 +301,146 @@ class Engine:
             f"FROM {table}\nWHERE {' AND '.join(cond)}\nGROUP BY t{g}\nORDER BY t{g}"
         )
 
+    # ---- debugging helpers (what the MCP tools `diagnose`, `find_errors`, `log_context` run) ----
+    ERROR_FILTER = "(level=ERROR OR level=FATAL OR level=CRITICAL OR status>=500)"
+
+    @staticmethod
+    def _terms(service: str = "", search: str = "") -> str:
+        if "|" in search or "[" in search:
+            raise QueryError("search takes plain search terms (words, \"phrases\", field=value), not a pipeline")
+        svc = f' service="{service}"' if service else ""
+        if '"' in service:
+            raise QueryError("bad service name")
+        return f"{svc} {search}".rstrip()
+
+    def patterns(self, search: str, time_from, time_to, by_service: bool = True, limit: int = 15) -> list[dict]:
+        """Message templates for `search`, with how each changed versus the equal-length period before."""
+        f, t = parse_time(time_from), parse_time(time_to)
+        spl = f"{search} | patterns {'by service ' if by_service else ''}limit={int(limit)}"
+        cur = self.query(spl, f, t)
+        prev = self.query(f"{search} | patterns {'by service ' if by_service else ''}limit=500", f - (t - f), f)
+        names = [c["name"] for c in cur["columns"]]
+        pi = [c["name"] for c in prev["columns"]]
+        key = (lambda r, n: (r[n.index("service")] if by_service else "", r[n.index("pattern")]))
+        before = {key(r, pi): r[pi.index("count")] for r in prev["rows"]}
+        out = []
+        for r in cur["rows"]:
+            d = dict(zip(names, r))
+            b = before.get(key(r, names), 0)
+            d["count_previous_period"] = b
+            d["change"] = "new" if b == 0 else f"{d['count'] / b:.1f}x"
+            out.append(d)
+        return out
+
+    def find_errors(self, time_from="now-1h", time_to="now", service: str = "", search: str = "", limit: int = 15) -> dict:
+        terms = f"{self.ERROR_FILTER}{self._terms(service, search)}"
+        f, t = parse_time(time_from), parse_time(time_to)
+        tot = self.query(f"{terms} | stats count by service | sort -count", f, t)
+        return {
+            "total_errors": sum(r[1] for r in tot["rows"]),
+            "errors_by_service": dict(tot["rows"]),
+            "patterns": self.patterns(terms, f, t, True, limit),
+            "note": "pattern = message with numbers/ids masked as <*>. change compares with the equal-length "
+                    "period just before. Use log_context(at=last_seen, host=sample_host) to see what happened around one.",
+        }
+
+    def context(self, at="", host: str = "", service: str = "", trace_id: str = "", before_s: int = 30,
+                after_s: int = 30, limit: int = 200) -> dict:
+        """Lines around a moment on one host/service, or every line of one trace."""
+        limit = max(1, min(int(limit), 1000))
+        cols = "ts, service, level, host, status, duration_ms, trace_id, message"
+        if trace_id:
+            if not re.fullmatch(r"[\w\-:.]{1,128}", trace_id):
+                raise QueryError("bad trace_id")
+            sql = f"SELECT {cols} FROM logs WHERE $__timeFilter(ts) AND trace_id = {q(trace_id)} ORDER BY ts LIMIT {limit}"
+            c = parse_time(at) if at else int(time.time() * 1000)
+            return self.query(sql, c - 86_400_000, c + 3_600_000, limit=limit)
+        if not at or not (host or service):
+            raise QueryError("give `at` (a timestamp) plus `host` or `service`, or a `trace_id`")
+        c = parse_time(at)
+        cond = " AND ".join(f"{k} = {q(v)}" for k, v in (("host", host), ("service", service)) if v)
+        sql = f"SELECT {cols} FROM logs WHERE $__timeFilter(ts) AND {cond} ORDER BY ts LIMIT {limit}"
+        return self.query(sql, c - int(before_s) * 1000, c + int(after_s) * 1000 + 1, limit=limit)
+
+    def diagnose(self, time_from="now-1h", time_to="now", service: str = "") -> dict:
+        """What is failing, since when, and what the failures look like - in one call."""
+        f, t = parse_time(time_from), parse_time(time_to)
+        if t <= f:
+            raise QueryError("time range is empty")
+        span = t - f
+        err = "if(level IN ('ERROR', 'FATAL', 'CRITICAL'), count, errors_5xx)"
+        svc = f" AND service = {q(service)}" if service else ""
+        # One pass over the 1-minute rollup: per service, per minute, for the range and the period before it.
+        rows = self.query(
+            f"SELECT service, toUnixTimestamp(minute) * 1000 AS m, sum(count) AS total, sum({err}) AS errors, "
+            f"sum(duration_sum) AS dur FROM logs_1m WHERE $__timeFilter(minute){svc} GROUP BY service, m ORDER BY service, m",
+            f - span, t, limit=50000)["rows"]
+        by_svc: dict[str, list] = {}
+        for name, m, total, errors, dur in rows:
+            by_svc.setdefault(name, []).append((m, total, errors, dur))
+        iso = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        median = lambda xs: sorted(xs)[len(xs) // 2] if xs else 0.0
+        services = []
+        for name, mins in by_svc.items():
+            cur = [x for x in mins if x[0] >= f - 59999]
+            base = [x for x in mins if x[0] < f - 59999]
+            total, errors, dur = (sum(x[i] for x in cur) for i in (1, 2, 3))
+            btotal, berrors, bdur = (sum(x[i] for x in base) for i in (1, 2, 3))
+            rate = 100 * errors / total if total else 0.0
+            brate = 100 * berrors / btotal if btotal else 0.0
+            # A minute is "hot" when its error rate is far above the typical minute (so a short
+            # incident is caught even if the whole-range average barely moves).
+            typical = median([100 * x[2] / x[1] for x in (base or cur) if x[1]])
+            hot = [x for x in cur if x[1] and x[2] >= 5 and 100 * x[2] / x[1] > max(3 * typical, typical + 5)]
+            status = "spiking" if hot else "elevated" if errors >= 20 and rate >= 1.3 * brate and rate - brate >= 0.5 else "normal"
+            d = {
+                "service": name, "status": status, "events": total, "errors": errors,
+                "error_rate_pct": round(rate, 2), "baseline_error_rate_pct": round(brate, 2),
+                "typical_minute_error_rate_pct": round(typical, 2),
+                "avg_duration_ms": round(dur / total, 1) if total else None,
+                "baseline_avg_duration_ms": round(bdur / btotal, 1) if btotal else None,
+                "_excess": sum(x[2] - x[1] * typical / 100 for x in hot) if hot else errors - (berrors * total / btotal if btotal else 0),
+            }
+            if hot:
+                peak = max(hot, key=lambda x: x[2] / x[1])
+                d.update({
+                    "spike_from": iso(max(f, hot[0][0])), "spike_to": iso(min(t, hot[-1][0] + 60000)),
+                    "spike_minutes": len(hot), "peak_minute": iso(peak[0]),
+                    "peak_error_rate_pct": round(100 * peak[2] / peak[1], 1),
+                    "spike_avg_duration_ms": round(sum(x[3] for x in hot) / sum(x[1] for x in hot), 1),
+                    "_win": (max(f, hot[0][0]), min(t, hot[-1][0] + 60000)),
+                })
+            services.append(d)
+        services.sort(key=lambda s: (s["status"] == "normal", -s["_excess"]))
+        flagged = [s for s in services if s["status"] != "normal"]
+        for s in flagged[:3]:
+            lo, hi = s.get("_win", (f, t))
+            s["top_error_patterns"] = [
+                {k: p[k] for k in ("pattern", "count", "change", "last_seen", "sample", "sample_host", "sample_trace_id") if k in p}
+                for p in self.patterns(f'{self.ERROR_FILTER} service="{s["service"]}"', lo, hi, False, 5)]
+        for s in services:
+            s.pop("_excess"), s.pop("_win", None)
+        if flagged:
+            top = flagged[0]
+            summary = (f"{top['service']}: " + (
+                f"error rate peaked at {top['peak_error_rate_pct']}% (typical minute {top['typical_minute_error_rate_pct']}%) "
+                f"between {top['spike_from']} and {top['spike_to']} UTC, avg latency {top['spike_avg_duration_ms']} ms then "
+                f"vs {top['baseline_avg_duration_ms']} ms baseline" if "spike_from" in top else
+                f"error rate {top['error_rate_pct']}% vs {top['baseline_error_rate_pct']}% in the previous period")
+                       + (f"; top pattern: {top['top_error_patterns'][0]['pattern']}" if top.get("top_error_patterns") else "")
+                       + (f". {len(flagged) - 1} other service(s) also above baseline." if len(flagged) > 1 else "."))
+        else:
+            summary = "No service is erroring meaningfully above its previous-period baseline."
+        return {
+            "summary": summary,
+            "compared_with": "the equal-length period immediately before the requested range; a minute counts as a "
+                             "spike when its error rate is >3x (and >5 points above) the typical minute",
+            "services": services,
+            "next_steps": ["log_context(at=<last_seen>, host=<sample_host>) for the lines around a failure",
+                           "find_errors(service=..., time_from=<spike_from>, time_to=<spike_to>) for every pattern",
+                           "timeseries(metric='error_rate_pct', group_by='service') for the chart"],
+        }
+
     # ---- saved views ----
     def save_view(self, name: str, sql: str, chart: str = "auto", time_from="now-1h", time_to="now") -> dict:
         name = name.strip()
@@ -353,6 +493,7 @@ DEFAULT_VIEWS = [
     ("p95 latency by service", "SELECT $__bucket(minute) AS t, service,\n       round(quantilesTDigestMerge(0.5, 0.95, 0.99)(duration_q)[2], 1) AS p95_ms\nFROM logs_1m\nWHERE $__timeFilter(minute)\nGROUP BY t, service\nORDER BY t, service", "line", "now-6h"),
     ("Top error services (raw scan)", "SELECT service, count() AS errors\nFROM logs\nWHERE $__timeFilter(ts) AND level = 'ERROR'\nGROUP BY service\nORDER BY errors DESC", "bar", "now-1h"),
     ("SPL: errors by dependency", 'earliest=-1h level=ERROR | rex "(?:calling|to|writing|for) (?<dep>[a-z-]+) after" | stats count, avg(duration_ms) AS avg_ms by dep | sort -count', "bar", "now-1h"),
+    ("SPL: error patterns", "level=ERROR | patterns by service", "table", "now-1h"),
     ("SPL: 5xx per minute by service", "status>=500 | timechart span=1m count by service", "line", "now-1h"),
     ("Search: timeout errors", "SELECT ts, service, host, status, duration_ms, message\nFROM logs\nWHERE $__timeFilter(ts) AND hasToken(message, 'timeout')\nORDER BY ts DESC\nLIMIT 200", "table", "now-1h"),
 ]
