@@ -176,6 +176,25 @@ All on the same 4 vCPU / 15 GB container. Scripts are in this folder.
 The one miss filters on a field extracted from the message at query time across 123 M candidate
 rows. Fix for production: promote hot fields to real (materialized) columns.
 
+**Old data — a 1-hour window 2–3 months back** (`bench_old.py`, 300 M rows over 90 daily
+partitions, OS cache dropped before each window, so the first run is cold):
+
+| 1-hour window | Cold first run | Warm |
+|---|---:|---:|
+| now | 12–72 ms | 9–48 ms |
+| 30 days back | 8–42 ms | 7–45 ms |
+| 60 days back | 8–72 ms | 6–43 ms |
+| 75 days back | 7–45 ms | 6–42 ms |
+| 89 days back | 7–40 ms | 6–40 ms |
+
+Ten queries per window: rollup chart, raw aggregation, SPL timechart/stats/rex, text search,
+search-time field filter, newest lines, `diagnose`, `find_errors`. Age makes no difference because
+a 1-hour range only opens that day's partition. `diagnose` also found an incident planted 75 days
+back (42 ms). Use absolute times anywhere: `2026-09-14 03:30:00`, ISO-8601, epoch, or SPL
+`earliest="09/14/2026:03:30:00"`. What does get slower with retention is a *long* range over raw
+rows (e.g. `p95 by service` over 30 days scans 100 M rows: ~0.5 s here); rollup-eligible charts stay fast (90-day daily chart: 78 ms).
+The very first query after the process starts took ~0.9 s on this dataset; later ones 7–13 ms.
+
 **Rollup routing (added because of the 300 M result).** `<service/level filters> | timechart|stats
 count / sum(duration_ms) / avg(duration_ms) [by service|level]` is answered from `logs_1m` for whole
 minutes plus raw rows for the two partial edge minutes, so results are exact (checked row-for-row
@@ -286,7 +305,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator
-- `bench.py` — latency benchmark; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
+- `bench.py` — latency benchmark; `bench_old.py` — old 1-hour windows; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
 - `test_real_logs.py`, `load_hdfs.py` — real-log checks (datasets from loghub, not included)
 - `web/index.html` — dependency-free UI (SVG charts)
 

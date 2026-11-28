@@ -54,6 +54,7 @@ def _compact(res: dict, sql: str, time_from: str, time_to: str, max_rows: int, c
         "rows": rows[:max_rows],
         "row_count": len(rows),
         "rows_omitted": max(0, len(rows) - max_rows),
+        "truncated_at_server_cap": res["truncated"],   # True = more rows existed than the 5000-row cap; narrow the query
         "interval_s": res["range"]["interval_s"],
         "stats": res["stats"],
         "chart_url": chart_url(sql, time_from, time_to, chart),

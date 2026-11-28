@@ -223,7 +223,7 @@ class Engine:
         expanded, rng = self.expand(sql, time_from, time_to)
         final = (
             f"{expanded}\nSETTINGS readonly = 1, max_execution_time = {max_seconds}, "
-            f"max_result_rows = {limit}, result_overflow_mode = 'break', "
+            f"max_result_rows = {limit + 1}, result_overflow_mode = 'break', "
             "output_format_json_quote_64bit_integers = 0, max_threads = 4"
         )
         try:
