@@ -141,6 +141,17 @@ def log_context(at: str = "", host: str = "", service: str = "", trace_id: str =
 
 
 @tool
+def ask_logs(question: str, max_rows: int = 100) -> dict:
+    """Answer a plain-English question about the logs, e.g. "p95 latency by service over the last 6 hours"
+    or "which hosts had the most 5xx errors yesterday". Translates it to a query, runs it, and returns the
+    generated query (so it can be refined with splunk_search) together with the rows and a chart link."""
+    t = eng.ask(question)
+    r = eng.query(t["query"], t["time_from"], t["time_to"])
+    return {"query": t["query"], "time_from": t["time_from"], "time_to": t["time_to"], "explanation": t["explanation"],
+            "translated_by": t["engine"], **_compact(r, t["query"], t["time_from"], t["time_to"], max_rows, t["chart"])}
+
+
+@tool
 def splunk_search(query: str, time_from: str = "now-1h", time_to: str = "now", max_rows: int = 100) -> dict:
     """Run a Splunk SPL search, translated to ClickHouse SQL on the fly. Examples:
     `level=ERROR timeout | stats count by service`, `status>=500 | timechart span=1m count by service`,
@@ -195,6 +206,12 @@ async def api_query(req: Request):
     b = await req.json()
     return await _call(eng.query, b.get("sql", ""), b.get("from", "now-1h"), b.get("to", "now"),
                        int(b.get("limit", 5000)))
+
+
+@mcp.custom_route("/api/ask", methods=["POST"])
+async def api_ask(req: Request):
+    b = await req.json()
+    return await _call(eng.ask, b.get("question", ""))
 
 
 @mcp.custom_route("/api/views", methods=["GET", "POST"])

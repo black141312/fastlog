@@ -489,6 +489,23 @@ class Engine:
                            "timeseries(metric='error_rate_pct', group_by='service') for the chart"],
         }
 
+    # ---- plain-English questions ----
+    def names(self) -> tuple[list[str], list[str]]:
+        """Known service and host names (cached 5 minutes) so questions can refer to them."""
+        if time.time() - getattr(self, "_names_at", 0) > 300:
+            def col(c):
+                r = json.loads(self.raw(f"SELECT DISTINCT {c} FROM logs_1h_dims WHERE hour > now() - INTERVAL 30 DAY ORDER BY {c} LIMIT 500").data())
+                return [x[0] for x in r["data"]]
+            self._names, self._names_at = (col("service"), col("host")), time.time()
+        return self._names
+
+    def ask(self, question: str) -> dict:
+        import nl
+        try:
+            return nl.translate(question, *self.names())
+        except nl.NlError as e:
+            raise QueryError(str(e)) from None
+
     # ---- saved views ----
     def save_view(self, name: str, sql: str, chart: str = "auto", time_from="now-1h", time_to="now") -> dict:
         name = name.strip()

@@ -41,6 +41,41 @@ typical minute), not a statistical model; pattern grouping is regex masking, so 
 in words (not numbers) stay separate; grouping *all* 11 M lines of a range takes ~2.5 s, so keep
 `log_patterns` to filtered searches or short ranges; trace context needs logs that share a trace id.
 
+## Ask in plain English
+
+Nobody has to learn SPL or SQL to get started: type a question in the "Ask" box (or call the
+`ask_logs` MCP tool) and it becomes a query, a time range and a chart. The generated query is
+shown and editable, so people pick up the query language as they go.
+
+![Ask](docs/screenshot-ask.png)
+
+```
+which services had the most errors yesterday      -> level=ERROR | stats count by service | sort -count
+5xx per minute by service                         -> status>=500 | timechart span=1m count by service
+p95 latency by service over the last 7 days       -> | stats p95(duration_ms) AS p95_ms by service | sort -p95_ms
+what errors are happening in payments             -> service=payments level=ERROR | patterns
+find "connection refused" in orders last 30 min   -> service=orders "connection refused" | head 100
+log volume by level per day for the last 3 months -> | timechart span=1d count by level        [now-90d]
+```
+
+Two translators sit behind it (`nl.py`):
+
+- **Claude** — used when the Anthropic SDK finds credentials (`ANTHROPIC_API_KEY`, or an `ant auth
+  login` profile). Handles free-form questions. The answer is schema-constrained, compiled by the
+  SPL translator, and sent back once with the compiler's error if it does not compile. Model is
+  `claude-opus-5-5` at low effort; set `FASTLOGS_NL_MODEL` to change it. Expect a second or more
+  per question for the translation itself — the query it produces is as fast as any other.
+- **Built-in rules** — always available, no network, instant. Understands errors/warnings/5xx/4xx,
+  service and host names found in the data, time phrases (last N minutes…months, yesterday, today,
+  "2 months ago", since a date), counts, latency percentiles, error rate, "by X", "over time / per
+  hour", "top N", "patterns", quoted phrases, "slower than N ms". Anything else gets a clear "I
+  couldn't work out a query" message rather than a guess.
+
+`python test_nl.py`: 24 questions translate to the expected query and run (5–40 ms), 3 nonsense
+inputs are rejected, and 5 checks cover the Claude path with a stub client (request shape, retry on
+a non-compiling query, fallback to rules on refusal). **The Claude path has not been run against the
+real API** — there were no credentials in the build environment — so its answer quality is untested.
+
 ## Splunk search (SPL)
 
 Type Splunk SPL instead of SQL anywhere (UI, saved views, MCP `splunk_search`). `spl.py` translates
@@ -319,6 +354,7 @@ claude mcp add --transport http fastlogs http://127.0.0.1:8765/mcp
 | `diagnose`, `find_errors`, `log_patterns`, `log_context` | debugging: see the section above |
 | `timeseries` | metric (count, errors, error_rate_pct, avg/p50/p95/p99 duration) by service/level over a range |
 | `search_logs` | newest-first lines, token search + service/level filters |
+| `ask_logs` | plain-English question → query + results |
 | `splunk_search` | Splunk SPL query, translated to SQL |
 | `query_logs` | arbitrary read-only SQL (time filter enforced) |
 | `describe_schema` | tables, columns, macros |
@@ -330,6 +366,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 ## Files
 
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)
+- `nl.py` — plain-English → query (Claude or built-in rules); `test_nl.py`
 - `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator

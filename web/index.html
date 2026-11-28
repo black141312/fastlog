@@ -47,6 +47,8 @@ textarea { width: 100%; min-height: 128px; font: 13px/1.5 ui-monospace, SFMono-R
 button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font: inherit; font-weight: 600; }
 button.ghost { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font: inherit; }
 .spacer { flex: 1; }
+.ask input { flex: 1; min-width: 200px; padding: 9px 10px; }
+#askNote { margin: -4px 0 8px; min-height: 0; }
 .stats { display: flex; gap: 18px; flex-wrap: wrap; color: var(--text2); font-size: 12px; margin: 10px 0 2px; font-variant-numeric: tabular-nums; }
 .stats b { color: var(--text); font-size: 15px; font-weight: 650; margin-right: 4px; }
 .err { color: var(--danger); white-space: pre-wrap; font: 13px ui-monospace, monospace; margin-top: 10px; }
@@ -97,6 +99,11 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
       <input id="viewName" placeholder="view name" style="width:170px" aria-label="view name">
       <button class="ghost" id="save">Save view</button>
     </div>
+    <div class="bar ask">
+      <input id="ask" placeholder="Ask in plain English — e.g. “which services had the most errors in the last 6 hours”" aria-label="Ask a question in plain English">
+      <button class="primary" id="askBtn">Ask</button>
+    </div>
+    <div class="note" id="askNote"></div>
     <textarea id="sql" spellcheck="false" aria-label="SPL or SQL query" placeholder="Splunk SPL:  level=ERROR timeout | timechart span=1m count by service
 …or ClickHouse SQL:  SELECT … FROM logs WHERE $__timeFilter(ts)"></textarea>
     <div class="bar" style="margin:10px 0 0">
@@ -257,6 +264,18 @@ $('views').addEventListener('click', async e => {
     if (confirm(`Delete view "${v.name}"?`)) { await api('/api/views/' + encodeURIComponent(v.name), { method: 'DELETE' }); refreshViews(); } }
 });
 PRESETS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { setRange('now-' + p, 'now'); run(); }; $('presets').appendChild(b); });
+async function ask() {
+  const question = $('ask').value.trim(); if (!question) return;
+  $('err').textContent = ''; $('askNote').textContent = 'Translating…';
+  try {
+    const t = await api('/api/ask', { body: { question } });
+    $('sql').value = t.query; $('chartType').value = t.chart || 'auto'; setRange(t.time_from, t.time_to);
+    $('askNote').textContent = `${t.explanation} Translated by ${t.engine} — the query is below; edit it if needed.`;
+    activeView = null; renderViews(); run();
+  } catch (e) { $('askNote').textContent = ''; $('err').textContent = e.message; }
+}
+$('askBtn').onclick = ask;
+$('ask').addEventListener('keydown', e => { if (e.key === 'Enter') ask(); });
 $('run').onclick = run;
 $('sql').addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') run(); });
 ['from', 'to'].forEach(id => $(id).addEventListener('change', () => { setRange($('from').value, $('to').value); run(); }));

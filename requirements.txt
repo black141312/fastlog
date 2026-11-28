@@ -1,3 +1,4 @@
 chdb>=4.5
 mcp>=2.3
 uvicorn
+anthropic>=2.14   # optional: plain-English questions via Claude (falls back to built-in rules)
