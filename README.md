@@ -83,6 +83,24 @@ extracted from the message at search time (2.3 s), and proving a term appears no
 (1.0 s). The lines themselves are still on screen in ~50–130 ms in the first two cases.
 `ui_test_search.js` clicks through the tab in a headless browser (11 checks).
 
+**First-ever searches.** The table above is warm (each search repeated). On a denser dataset (62 M
+rows in 7 days, ~9 M rows/day), searching words never used before in the process:
+
+| Range | First-ever: lines | First-ever: timeline + filters | Repeat: lines / timeline + filters |
+|---|---:|---:|---:|
+| 1 h | 14–28 ms | 9–12 ms | 12 ms / 9–11 ms |
+| 24 h | 11 ms | 23–322 ms | 11–14 ms / 22 ms |
+| 7 d | 12–13 ms | 273–597 ms | 13–14 ms / 51–53 ms |
+
+So the Search tab stays under a second on first use too. The text index is what makes that true:
+with it disabled the same 7-day count took ~1.0–1.1 s instead of 47–230 ms.
+
+What is slow the first time is any query that has to read the message text of millions of rows from
+disk — a search-time field on a common value, or an SPL `... | head N` over a long range (SPL event
+searches do not use the newest-first window scan; only the Search tab does). On this dataset those
+took 1–3 s on first run (one took 21 s) and 50–500 ms when repeated. This is the likely cause of the
+"slow first queries" noted further down.
+
 ## Ask in plain English
 
 Nobody has to learn SPL or SQL to get started: type a question in the "Ask" box (or call the
@@ -393,6 +411,9 @@ Disk: DuckDB 1.75 GB, ClickHouse 2.01 GB including the text index.
 **UI and MCP.** `ui_test`-style click-through in headless Chromium: 10/10 (run with Ctrl+Enter,
 presets, custom range, save, copy link and reopen, `?view=`, chart type, error display, delete,
 phone width). The official MCP Python SDK client connected, listed the 8 tools and called each.
+
+**Upgrade bug found and fixed:** a dataset loaded before the hourly rollups existed had them empty, so
+charts routed to them returned wrong (empty) results; empty rollups are now backfilled from raw logs at start-up.
 
 **Bugs these tests found and fixed:** SPL aggregates were silently capped at 1000 rows; raw event
 lists were auto-drawn as a line chart; 3 px horizontal overflow at phone width; full-range

@@ -213,6 +213,7 @@ class Engine:
         self.ch = session.Session(str(data_dir / "clickhouse"))
         for ddl in SCHEMA:
             self.ch.query(ddl)
+        self._backfill_rollups()
         self.meta = sqlite3.connect(data_dir / "views.sqlite", check_same_thread=False)
         self.meta.execute(
             "CREATE TABLE IF NOT EXISTS views (name TEXT PRIMARY KEY, sql TEXT NOT NULL, "
@@ -220,6 +221,18 @@ class Engine:
             "created_at TEXT NOT NULL)"
         )
         self.meta.commit()
+
+    def _backfill_rollups(self) -> None:
+        """A rollup added after data was loaded starts empty (materialized views only see new inserts),
+        and queries routed to it would silently return nothing. Fill any empty rollup from the raw logs."""
+        count = lambda t: int(json.loads(self.ch.query(f"SELECT count() FROM {t}", "JSONCompact").data())["data"][0][0])
+        if not count("logs"):
+            return
+        for ddl in SCHEMA:
+            m = re.search(r"CREATE MATERIALIZED VIEW IF NOT EXISTS \w+ TO (\w+) AS\s+(SELECT.*)", ddl, re.S)
+            if m and not count(m.group(1)):
+                print(f"backfilling empty rollup {m.group(1)} from logs ...", flush=True)
+                self.ch.query(f"INSERT INTO {m.group(1)} {m.group(2)}", "Null")
 
     # ---- raw access (trusted callers: seeding, stats) ----
     def raw(self, sql: str, fmt: str = "JSONCompact"):
