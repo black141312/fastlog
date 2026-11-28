@@ -69,8 +69,9 @@ def seed(eng: Engine, rows: int = 20_000_000, days: int = 7) -> None:
         insert_chunk(eng, per_chunk, lo, 86_400_000, d, inc_lo, inc_hi)
         if days <= 30 or (d + 1) % 30 == 0 or d + 1 == days:
             print(f"  day {d + 1}/{days}: {per_chunk * (d + 1):,} rows  ({time.time() - t0:.1f}s)", flush=True)
-    for t in ("logs_1m", "logs_1h", "logs_1h_dims"):
-        eng.raw(f"OPTIMIZE TABLE {t} FINAL", "Null")
+    if not eng.cluster:   # Distributed tables cannot be optimized; shards merge their rollups in the background
+        for t in ("logs_1m", "logs_1h", "logs_1h_dims"):
+            eng.raw(f"OPTIMIZE TABLE {t} FINAL", "Null")
     for name, sql, chart, frm in DEFAULT_VIEWS:
         eng.save_view(name, sql, chart, frm, "now")
     dt = time.time() - t0

@@ -169,6 +169,25 @@ class _NoLock:
         return False
 
 
+class HttpSession:
+    """Same `.query(sql, fmt).data()` surface as a chDB session, against a real ClickHouse server
+    (single node or the coordinator of a cluster) over its HTTP interface."""
+
+    def __init__(self, url: str):
+        self.url = url.rstrip("/")
+
+    def query(self, sql: str, fmt: str = "JSONCompact"):
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        req = urllib.request.Request(f"{self.url}/?{urllib.parse.urlencode({'default_format': fmt})}", sql.encode())
+        try:
+            body = urllib.request.urlopen(req, timeout=3600).read().decode()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(e.read().decode(errors="replace")) from None
+        return type("Result", (), {"data": lambda self: body})()
+
+
 class QueryError(ValueError):
     pass
 
@@ -209,8 +228,12 @@ class Engine:
         self.data_dir = data_dir
         # One query at a time by default. FASTLOGS_PARALLEL=1 lets queries overlap (chDB allows
         # concurrent reads on one session); see loadtest.py for the measured difference.
-        self.lock = _NoLock() if os.environ.get("FASTLOGS_PARALLEL") == "1" else threading.Lock()
-        self.ch = session.Session(str(data_dir / "clickhouse"))
+        # FASTLOGS_CLICKHOUSE_URL=http://host:8123 uses a real ClickHouse server (or a cluster's
+        # coordinator) instead of the embedded engine; the server handles concurrency itself.
+        url = os.environ.get("FASTLOGS_CLICKHOUSE_URL")
+        self.cluster = os.environ.get("FASTLOGS_CLUSTER", "")     # cluster name when tables are Distributed
+        self.lock = _NoLock() if url or os.environ.get("FASTLOGS_PARALLEL") == "1" else threading.Lock()
+        self.ch = HttpSession(url) if url else session.Session(str(data_dir / "clickhouse"))
         for ddl in SCHEMA:
             self.ch.query(ddl)
         self._backfill_rollups()
@@ -650,10 +673,12 @@ class Engine:
         return n > 0
 
     def stats(self) -> dict:
+        parts = f"clusterAllReplicas({self.cluster}, system.parts)" if self.cluster else "system.parts"
         r = json.loads(self.raw(
             "SELECT table, sum(rows) AS rows, sum(bytes_on_disk) AS disk, "
             "sum(data_uncompressed_bytes) AS raw, count() AS parts "
-            "FROM system.parts WHERE active AND database = currentDatabase() GROUP BY table ORDER BY table "
+            f"FROM (SELECT replaceRegexpOne(table, '_local$', '') AS table, rows, bytes_on_disk, data_uncompressed_bytes "
+            f"FROM {parts} WHERE active AND database = currentDatabase()) GROUP BY table ORDER BY table "
             "SETTINGS output_format_json_quote_64bit_integers = 0").data())
         tables = {row[0]: dict(rows=row[1], disk_bytes=row[2], uncompressed_bytes=row[3], parts=row[4])
                   for row in r["data"]}

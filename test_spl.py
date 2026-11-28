@@ -80,7 +80,7 @@ EQUIV = [
     ("| timechart span=1m count by level",   # > 1000 rows: aggregates must never be truncated
      "SELECT toStartOfInterval(ts, INTERVAL 60 second) t, level, count() FROM logs WHERE $__timeFilter(ts) GROUP BY t, level ORDER BY t, level"),
     ("level=ERROR service=orders | patterns limit=3 | fields pattern, count",
-     f"SELECT replaceRegexpAll(message, {q(PATTERN_MASK)}, '\\\\1<*>') p, count() c FROM logs WHERE $__timeFilter(ts) AND level='ERROR' AND service='orders' GROUP BY p ORDER BY c DESC LIMIT 3"),
+     f"SELECT replaceRegexpAll(message, {q(PATTERN_MASK)}, '\\\\1<*>') p, count() c FROM logs WHERE $__timeFilter(ts) AND level='ERROR' AND service='orders' GROUP BY p ORDER BY c DESC, p LIMIT 3"),
     # rollup-routed (logs_1m + raw edge minutes) must equal a raw scan exactly
     ("| stats count, sum(duration_ms) AS s by service, level",
      "SELECT service, level, count(), sum(duration_ms) FROM logs WHERE $__timeFilter(ts) GROUP BY service, level ORDER BY service, level"),

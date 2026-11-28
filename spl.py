@@ -1013,7 +1013,7 @@ class Compiler:
         self.wrap(
             ", ".join(ident(k) for k in keys) + ", count() AS `count`, min(`_time`) AS `first_seen`, "
             "max(`_time`) AS `last_seen`, argMax(`message`, `_time`) AS `sample`" + extra,
-            f"GROUP BY {', '.join(ident(k) for k in keys)}\nORDER BY `count` DESC\nLIMIT {limit}")
+            f"GROUP BY {', '.join(ident(k) for k in keys)}\nORDER BY `count` DESC, `pattern`\nLIMIT {limit}")
         self.fields = {**{k: self.fields[k] for k in keys}, "count": "num", "first_seen": "time", "last_seen": "time",
                        "sample": "str", **({"sample_host": "str"} if "sample_host" in extra else {}),
                        **({"sample_trace_id": "str"} if "sample_trace_id" in extra else {})}
