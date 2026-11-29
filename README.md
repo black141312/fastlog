@@ -101,6 +101,86 @@ searches do not use the newest-first window scan; only the Search tab does). On 
 took 1–3 s on first run (one took 21 s) and 50–500 ms when repeated. This is the likely cause of the
 "slow first queries" noted further down.
 
+## Fields, alerts, access control and audit
+
+Added after comparing the POC with how LinkedIn, Netflix and Uber run logs on ClickHouse and with what
+practitioners say is missing from ClickHouse-based log tools.
+
+**Work moved from query time to ingest time.** Each line's `key=value` pairs are parsed once into an
+`attrs` map, the message template (numbers and ids masked) is stored in a `pattern` column, and
+`trace_id` gets a Bloom-filter index. SPL, search and the debugging tools use them automatically.
+Same 300 M rows, same results, warm median of 3 (the trace lookup uses a fresh id every run):
+
+| Query | Before (regex / scan at query time) | After (stored at ingest) | |
+|---|---:|---:|---:|
+| `bytes>19990 \| stats count, avg(bytes) by service`, 30 d | 1 628 ms | 336 ms | 4.8× |
+| distinct users, 24 h | 88 ms | 20 ms | 4.4× |
+| `user=42 \| stats count by service`, 1 year | 2 280 ms | 1 486 ms | 1.5× |
+| error patterns by service, 30 d | 205 ms | 47 ms | 4.4× |
+| patterns over every line, 7 d (5.75 M lines) | 2 017 ms | 26 ms | 77× |
+| patterns over every line, 90 d (74 M lines) | 25 122 ms | 247 ms | 102× |
+| all lines of one trace id, 1 year | 2 710 ms | 100 ms | 27× |
+
+What it costs: ingest drops from 0.58 M to 0.25 M rows/s on this machine and the table grows 41 %
+(10.5 → 14.8 GB). The one weak result, `user=42` over a year, is an equality on a value that also
+appears as a byte count in about half of all data blocks, so the index on map values cannot skip
+much; a dedicated column per hot field would. A dataset created before this change is upgraded in
+place (old parts compute the new columns on read until they are rewritten).
+
+**Field sidebar and columns (Search tab).** Every field found in the newest 2,000 matching lines —
+table columns and message fields alike — with the share of lines that have it and its top values;
+`+` / `−` on a value filters for or against it; any field can be shown as a column, removed again,
+and the choice is remembered. A "wrap long lines" toggle. `ui_test_fields.cjs`: 11 checks.
+
+![Fields](docs/screenshot-fields.png)
+
+**Alerts.** Any query that returns a number can be an alert: it is re-run every N seconds over a
+sliding window and compared with a threshold. A query with several rows (`... | stats count by
+service`) is checked per row, so one alert reports which groups crossed the line. State changes go
+to a history table and, optionally, to a webhook as JSON. Alerts tab in the UI ("Create alert…" on
+the Query tab carries the query over) and MCP tools `list_alerts`, `create_alert`, `alert_history`.
+
+![Alerts](docs/screenshot-alerts.png)
+
+**Access tokens and audit log.** `FASTLOGS_TOKENS="alice:secret1,claude:secret2"` makes every `/api`
+and `/mcp` request need `Authorization: Bearer <secret>`; the UI asks for the token once per tab.
+Every query, search, question, ingest, alert change and MCP tool call is recorded with who made it,
+through which door (UI or MCP), the query text, rows returned and duration. Audit tab in the UI.
+With tokens off (the default) everything still works and is logged as "anonymous".
+
+**Ingest endpoint.** `POST /api/ingest` takes a JSON array of events (`message`, and optionally
+`ts`, `service`, `level`, `host`, `status`, `duration_ms`, `trace_id`), up to 10,000 per request:
+
+```bash
+curl -X POST localhost:8765/api/ingest -H 'content-type: application/json' -d \
+  '[{"service":"shop","level":"error","status":500,"message":"checkout failed order=77 reason=card_declined"}]'
+```
+
+`python test_ops.py` drives all of this over HTTP against its own server (20 checks): tokens refused
+and accepted on both doors, ingested lines searchable by their fields, an alert going ok → firing →
+resolved with both webhook calls and per-group reporting, and the audit log attributing UI and MCP
+actions to the right identity.
+
+**Evaluation set for `diagnose`** (`eval_debug.py`): 16 planted incidents of varying strength and
+length across 8 services, plus 12 quiet periods, each queried over a range the way Claude would.
+
+| | Result |
+|---|---|
+| Error incidents, service error rate ≥ 8 % | 11 / 11 detected |
+| Error incidents, service error rate 3–5 % | 0 / 3 detected |
+| Latency-only incidents (errors unchanged) | 2 / 2 detected |
+| Quiet periods with a false alarm | 0 / 12 |
+| Incident ranges blaming a wrong service | 0 / 16 |
+| Reported window vs true window (overlap) | median 1.00, worst 0.60 |
+| Error patterns returned | 11 / 11 |
+| Time per call | median 24 ms |
+
+The first run of this evaluation found two real faults, both fixed: a single noisy minute could
+raise a false alarm or stretch the reported window, and latency-only incidents were invisible
+(`diagnose` now reports a `slow` status). The remaining blind spot is deliberate: an error rate
+that roughly doubles or triples from a low base stays under the threshold. This scores the
+detector on synthetic incidents; it says nothing about how well a model reasons from its output.
+
 ## Ask in plain English
 
 Nobody has to learn SPL or SQL to get started: type a question in the "Ask" box (or call the
@@ -220,14 +300,15 @@ ClickHouse is also what most of the newer observability stacks are built on (Sig
 │   • read-only, 5 s and 5000-row caps                                                      │
 │   • saved views (SQL or SPL + time range + chart type)                                    │
 │   • debugging: error patterns, spike detection, context around a failure                  │
+│   • alerts on any query, access tokens, audit log of every query and tool call            │
 └───────────────┬───────────────────────────────────────────────┬───────────────────────────┘
                 │ HTTP JSON                                     │ MCP (HTTP, /mcp)
                 ▼                                               ▼
    Web UI  (web/index.html)                        Claude / any MCP client
-   Search tab, Ask box, query box → graph,            diagnose · find_errors · log_patterns ·
-   time range picker, save view, share link        log_context · ask_logs · timeseries ·
+   Search (fields, columns), Ask, Query,            diagnose · find_errors · log_patterns ·
+   Alerts and Audit tabs, saved views, links       log_context · ask_logs · timeseries ·
                                                    search_logs · splunk_search · query_logs ·
-                                                   saved views
+                                                   alerts · saved views
 ```
 
 How a request flows:
@@ -502,6 +583,7 @@ claude mcp add --transport http fastlogs http://127.0.0.1:8765/mcp
 | `diagnose`, `find_errors`, `log_patterns`, `log_context` | debugging: see the section above |
 | `timeseries` | metric (count, errors, error_rate_pct, avg/p50/p95/p99 duration) by service/level over a range |
 | `search_logs` | newest-first lines, token search + service/level filters |
+| `list_alerts`, `create_alert`, `alert_history` | alerts on any query |
 | `ask_logs` | plain-English question → query + results |
 | `splunk_search` | Splunk SPL query, translated to SQL |
 | `query_logs` | arbitrary read-only SQL (time filter enforced) |
@@ -514,6 +596,8 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 ## Files
 
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)
+- `alerts.py` — alerts and the audit log; `test_ops.py` — tokens, audit, ingest and alerts end to end
+- `eval_debug.py` — evaluation set for the debugging tools
 - `nl.py` — plain-English → query (Claude or built-in rules); `test_nl.py`
 - `spl.py` — SPL → ClickHouse SQL translator; `test_spl.py` — its checks
 - `server.py` — web UI + JSON API + MCP tools in one process
@@ -525,11 +609,14 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 
 ## Not done / next steps for production
 
-- Real ClickHouse (server or Cloud) with a read-only DB user instead of the regex SQL guard used here; auth on the UI and MCP endpoints (currently localhost-only, no auth).
-- Ingest via OTel Collector or Vector (`clickhouseexporter`) with batching/async inserts; Kafka if bursts need buffering.
-- Dynamic attributes: add a `JSON`/`Map` column for arbitrary fields; more rollups (per host, per status) as query patterns emerge.
+- A read-only database user instead of the regex SQL guard; the access tokens here are shared secrets with no roles, expiry or per-user permissions, and are not a substitute for real authentication (OIDC/SSO) or TLS.
+- Ingest via OTel Collector or Vector with batching, and Kafka if bursts need buffering; `/api/ingest` is a convenience, not a pipeline.
+- A dedicated column per hot message field (the `attrs` map helps 4–5×, but an equality on a common value still scans); nested JSON logs.
+- Replication and failover (replicas, ClickHouse Keeper); shards on separate machines.
 - Retention: `TTL ts + INTERVAL 30 DAY`, tiered storage to S3.
-- More SPL: `spath`/JSON fields, `transaction`, `join`/subsearches, `lookup`; pivoted `chart` output; materialized columns for hot search-time fields.
+- More SPL: `spath`/JSON fields, `transaction`, `join`/subsearches, `lookup`; pivoted `chart` output; importing Splunk dashboards, saved searches and alerts.
+- Alerting is minimal: no silencing, grouping, escalation or "for N minutes" hold-off; the webhook URL is not restricted, so only expose alert creation to trusted users.
+- Detection of weak incidents (error rate rising from ~2 % to 3–5 %), and an evaluation of how well a model uses the debugging tools, not only of the tools themselves.
 - Text search is whole-token (case-insensitive); add an ngram index for fast substring/wildcard search.
-- Server-rendered PNG charts so MCP clients can show the graph inline rather than via link.
-- Alerts on saved views.
+- Multi-panel dashboards in the UI; server-rendered charts so MCP clients can show a graph inline.
+- A note on the benchmark numbers: "warm" medians repeat the same query, and ClickHouse remembers which data blocks matched a filter, so a repeated query can be much faster than a new one (a trace lookup measured 8 ms repeated against 100 ms with a fresh id). The first-run figures quoted alongside are the ones to plan with.

@@ -65,7 +65,7 @@ mcp = MCPServer(
         "Sub-second log analytics over ClickHouse. Every query needs a time range (from/to, e.g. "
         "'now-15m'..'now'). For debugging start with `diagnose` (what is failing, since when, top error "
         "patterns), then `find_errors` / `log_patterns` (auto-grouped message templates) and `log_context` "
-        "(lines around a failure). Use `timeseries` and `search_logs` for charts and lookups, `splunk_search` for Splunk SPL "
+        "(lines around a failure). `list_alerts` shows what is firing right now. Use `timeseries` and `search_logs` for charts and lookups, `splunk_search` for Splunk SPL "
         "(search terms | stats | timechart | eval | rex ...) and `query_logs` for custom SQL "
         "(call `describe_schema` first). Each result includes chart_url: a link that opens the "
         "same query as a graph; `save_view` persists it."
