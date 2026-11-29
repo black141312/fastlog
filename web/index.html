@@ -22,6 +22,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 header { display: flex; align-items: baseline; gap: 14px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
 header h1 { font-size: 16px; margin: 0; letter-spacing: -.01em; }
@@ -47,6 +48,12 @@ textarea { width: 100%; min-height: 128px; font: 13px/1.5 ui-monospace, SFMono-R
 button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 16px; cursor: pointer; font: inherit; font-weight: 600; }
 button.ghost { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font: inherit; }
 .spacer { flex: 1; }
+.badge { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+.badge.firing { border-color: var(--lv-error); } .badge.error { border-color: var(--lv-warn); }
+.aform { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin: 4px 0 14px; align-items: end; }
+.aform label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text2); min-width: 0; } .aform .w2 { grid-column: span 2; } .aform .w6 { grid-column: 1 / -1; }
+.aform input, .aform select { width: 100%; } @media (max-width: 800px) { .aform { grid-template-columns: 1fr 1fr; } .aform .w2, .aform .w6 { grid-column: 1 / -1; } }
+td.wrap { white-space: normal; overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
 .tabs { display: flex; gap: 4px; margin: -2px 0 12px; border-bottom: 1px solid var(--border); }
 .tabs button { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text2); padding: 6px 14px 8px; cursor: pointer; font: inherit; font-weight: 600; margin-bottom: -1px; }
 .tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
@@ -61,7 +68,23 @@ button.ghost { background: var(--surface); color: var(--text); border: 1px solid
 .chip { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 999px; padding: 2px 9px; cursor: pointer; font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; }
 .chip:hover { border-color: var(--accent); } .chip b { color: var(--text2); font-weight: 500; margin-left: 5px; }
 .lines { margin-top: 10px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.ln { display: grid; grid-template-columns: 168px 52px 110px minmax(0, 1fr); gap: 10px; padding: 4px 10px; border-bottom: 1px solid var(--grid); cursor: pointer; }
+.ln { display: grid; grid-template-columns: var(--cols, 168px 52px 110px minmax(0, 1fr)); gap: 10px; padding: 4px 10px; border-bottom: 1px solid var(--grid); cursor: pointer; }
+.ln.head { cursor: default; color: var(--text2); font-weight: 600; background: var(--surface); position: sticky; top: 0; }
+.ln.head:hover { background: var(--surface); } .ln.head button { background: none; border: 0; color: var(--text2); cursor: pointer; padding: 0 0 0 4px; font: inherit; }
+.lines.nowrap .ln .m { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ln .c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sgrid { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 14px; margin-top: 10px; align-items: start; }
+@media (max-width: 1000px) { .sgrid { grid-template-columns: minmax(0, 1fr); } }
+#sFields { border: 1px solid var(--border); border-radius: 6px; font-size: 12px; max-height: 720px; overflow: auto; }
+#sFields h3 { margin: 0; padding: 8px 10px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text2); }
+.fld { border-top: 1px solid var(--grid); } .fld > .fh { display: flex; align-items: center; gap: 6px; padding: 5px 8px 5px 10px; }
+.fld .fn { flex: 1; min-width: 0; background: none; border: 0; color: var(--text); text-align: left; cursor: pointer; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; padding: 0; }
+.fld .pc { color: var(--text2); font-variant-numeric: tabular-nums; } .fld .col { background: none; border: 1px solid var(--border); border-radius: 4px; color: var(--text2); cursor: pointer; font: inherit; padding: 0 5px; }
+.fld .col.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.fv { padding: 0 8px 8px 10px; } .fv .v { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: 6px; align-items: center; padding: 2px 0; }
+.fv .v span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; } .fv .v b { color: var(--text2); font-weight: 500; font-variant-numeric: tabular-nums; }
+.fv .v button { background: none; border: 1px solid var(--border); border-radius: 4px; color: var(--text2); cursor: pointer; width: 20px; height: 18px; line-height: 14px; padding: 0; font: inherit; }
+.fv .v button:hover { border-color: var(--accent); color: var(--text); } .fv .bar { height: 3px; background: var(--s1); border-radius: 2px; grid-column: 1 / -1; opacity: .55; }
 .ln:hover { background: var(--bg); } .ln.anchor { background: var(--bg); font-weight: 600; }
 .ln .t { color: var(--text2); white-space: nowrap; } .ln .m { overflow-wrap: anywhere; } .ln .s { color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lv { font-weight: 700; font-size: 11px; } .lv::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 5px; background: var(--c); }
@@ -70,7 +93,7 @@ mark { background: var(--hl); color: inherit; border-radius: 2px; padding: 0 1px
 .detail { padding: 8px 10px 10px; background: var(--bg); border-bottom: 1px solid var(--grid); cursor: default; }
 .detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 14px; margin: 0 0 8px; } .detail dt { color: var(--text2); } .detail dd { margin: 0; overflow-wrap: anywhere; }
 .detail .ctx { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); margin-top: 8px; max-height: 320px; overflow: auto; }
-@media (max-width: 800px) { .ln { grid-template-columns: 1fr; gap: 0; } }
+@media (max-width: 800px) { .ln { grid-template-columns: 1fr !important; gap: 0; } .ln.head { display: none; } }
 .ask input { flex: 1; min-width: 200px; padding: 9px 10px; }
 #askNote { margin: -4px 0 8px; min-height: 0; }
 .stats { display: flex; gap: 18px; flex-wrap: wrap; color: var(--text2); font-size: 12px; margin: 10px 0 2px; font-variant-numeric: tabular-nums; }
@@ -111,9 +134,9 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
   </aside>
   <main class="card">
     <div class="tabs" role="tablist">
-      <button id="tabSearch" role="tab">Search</button><button id="tabQuery" role="tab" class="on">Query</button>
+      <button id="tabSearch" role="tab">Search</button><button id="tabQuery" role="tab" class="on">Query</button><button id="tabAlerts" role="tab">Alerts</button><button id="tabAudit" role="tab">Audit</button>
     </div>
-    <div class="bar">
+    <div class="bar" id="rangeBar">
       <div class="seg" id="presets"></div>
       <input class="t" id="from" value="now-1h" aria-label="from" title="from: now-15m, now-7d, ISO-8601 or epoch">
       <span>→</span>
@@ -135,8 +158,36 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
       <div class="err" id="sErr"></div>
       <div id="sHist"></div>
       <div class="facets" id="sFacets"></div>
-      <div class="lines" id="sLines" hidden></div>
-      <div class="bar" style="margin:10px 0 0"><button class="ghost" id="sMore" hidden>Load older</button><span class="note" id="sNote"></span></div>
+      <div class="sgrid">
+        <div id="sFields" aria-label="Fields"></div>
+        <div>
+          <div class="bar" style="margin:0 0 8px"><label class="note"><input type="checkbox" id="sWrap" checked> Wrap long lines</label><span class="note" id="sColsNote"></span></div>
+          <div class="lines" id="sLines" hidden></div>
+          <div class="bar" style="margin:10px 0 0"><button class="ghost" id="sMore" hidden>Load older</button><span class="note" id="sNote"></span></div>
+        </div>
+      </div>
+    </div>
+    <div id="alertsView" hidden>
+      <h2>New alert</h2>
+      <div class="aform">
+        <label class="w2">Name<input id="aName" placeholder="payments 5xx"></label>
+        <label>Window<select id="aFrom"><option>now-1m</option><option selected>now-5m</option><option>now-15m</option><option>now-1h</option><option>now-24h</option></select></label>
+        <label>Fires when value<select id="aOp"><option>&gt;</option><option>&gt;=</option><option>&lt;</option><option>&lt;=</option><option>==</option><option>!=</option></select></label>
+        <label>Threshold<input id="aThr" type="number" step="any" value="100"></label>
+        <label>Check every (s)<input id="aInt" type="number" min="5" value="60"></label>
+        <label class="w6">Query — SPL or SQL returning a number; one row per group is checked separately<input id="aQuery" spellcheck="false" style="font-family:ui-monospace,monospace" placeholder="status>=500 | stats count by service"></label>
+        <label class="w2" style="grid-column: span 4">Webhook URL (optional, gets a JSON POST on every change)<input id="aHook" placeholder="https://…"></label>
+        <button class="primary w2" id="aSave">Create alert</button>
+      </div>
+      <div class="err" id="aErr"></div>
+      <h2>Alerts</h2>
+      <div class="tablewrap" style="max-height:none"><table id="aTable"></table></div>
+      <h2 style="margin-top:16px">History</h2>
+      <div class="tablewrap"><table id="aEvents"></table></div>
+    </div>
+    <div id="auditView" hidden>
+      <div class="note" id="auditNote" style="margin-bottom:8px"></div>
+      <div class="tablewrap" style="max-height:640px"><table id="auditTable"></table></div>
     </div>
     <div id="queryView">
     <div class="bar ask">
@@ -149,6 +200,7 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
     <div class="bar" style="margin:10px 0 0">
       <button class="primary" id="run">Run ⌘/Ctrl+Enter</button>
       <button class="ghost" id="share">Copy link</button>
+      <button class="ghost" id="mkAlert" title="Create an alert from this query">Create alert…</button>
       <span class="note" id="toast"></span>
     </div>
     <div class="stats" id="stats"></div>
@@ -176,8 +228,16 @@ const fmtT = (ms, long) => { const d = new Date(ms); const hm = pad(d.getUTCHour
   return long ? MON[d.getUTCMonth()]+' '+d.getUTCDate()+' '+hm : hm; };
 let activeView = null;
 
-async function api(path, opts) {
-  const r = await fetch(path, opts && { method: opts.method || 'POST', headers: {'content-type': 'application/json'}, body: opts.body && JSON.stringify(opts.body) });
+let authToken = ''; try { authToken = sessionStorage.getItem('fastlogs.token') || ''; } catch {}
+async function api(path, opts, retried) {
+  const headers = { 'content-type': 'application/json' }; if (authToken) headers.authorization = 'Bearer ' + authToken;
+  const r = await fetch(path, { method: opts ? opts.method || 'POST' : 'GET', headers, body: opts && opts.body ? JSON.stringify(opts.body) : undefined });
+  if (r.status === 401 && !retried) {      // server has access tokens switched on: ask once, keep for this browser tab
+    if (!api.asking) api.asking = Promise.resolve().then(() => { authToken = (prompt('This fastlogs server needs an access token:') || '').trim();
+      try { sessionStorage.setItem('fastlogs.token', authToken); } catch {} });
+    await api.asking; if (!authToken) { api.asking = null; throw new Error('access token required'); }
+    return api(path, opts, true);
+  }
   const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 
@@ -310,9 +370,41 @@ const go = () => mode === 'search' ? doSearch() : run();
 const LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR'], LVC = { DEBUG: 'var(--lv-debug)', INFO: 'var(--lv-info)', WARN: 'var(--lv-warn)', ERROR: 'var(--lv-error)' };
 const isoUtc = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
 function setMode(m) {
-  mode = m; $('searchView').hidden = m !== 'search'; $('queryView').hidden = m !== 'query';
-  $('tabSearch').classList.toggle('on', m === 'search'); $('tabQuery').classList.toggle('on', m === 'query');
-  document.querySelectorAll('.qonly').forEach(e => e.hidden = m !== 'query');
+  mode = m; $('searchView').hidden = m !== 'search'; $('queryView').hidden = m !== 'query'; $('alertsView').hidden = m !== 'alerts'; $('auditView').hidden = m !== 'audit';
+  for (const [id, k] of [['tabSearch', 'search'], ['tabQuery', 'query'], ['tabAlerts', 'alerts'], ['tabAudit', 'audit']]) $(id).classList.toggle('on', m === k);
+  document.querySelectorAll('.qonly').forEach(e => e.hidden = m !== 'query'); $('rangeBar').hidden = m === 'alerts' || m === 'audit';
+  clearInterval(setMode.timer); if (m === 'alerts') { loadAlerts(); setMode.timer = setInterval(loadAlerts, 5000); } if (m === 'audit') loadAudit();
+}
+// ---------------------------------------------------------------- Alerts + audit
+const STATE = { firing: ['●', 'FIRING', 'var(--lv-error)'], ok: ['✓', 'OK', 'var(--s6)'], error: ['!', 'ERROR', 'var(--lv-warn)'], pending: ['…', 'PENDING', 'var(--text2)'] };
+const badge = st => { const [i, l, c] = STATE[st] || STATE.pending; return `<span class="badge ${esc(st)}"><span style="color:${c}">${i}</span>${l}</span>`; };
+const firingText = f => Object.entries(f || {}).map(([k, v]) => `${esc(k)} = ${fmtN(v)}`).join(', ');
+async function loadAlerts() {
+  try {
+    const d = await api('/api/alerts');
+    $('aTable').innerHTML = '<thead><tr><th>State</th><th>Name</th><th>Condition</th><th>Firing for</th><th class="n">Last value</th><th>Last checked (UTC)</th><th></th></tr></thead><tbody>' +
+      (d.alerts.map(a => `<tr><td>${badge(a.state)}</td><td>${esc(a.name)}</td><td class="wrap">${esc(a.query)}<br><span class="note">${esc(a.op)} ${a.threshold} over ${esc(a.time_from)}, every ${a.interval_s}s${a.webhook ? ' · webhook' : ''}</span>` +
+        `${a.last_error ? `<br><span style="color:var(--danger)">${esc(a.last_error)}</span>` : ''}</td><td class="wrap">${firingText(a.firing) || '–'}</td><td class="n">${a.last_value == null ? '–' : fmtN(a.last_value)}</td><td>${esc(a.last_checked || '–')}</td>` +
+        `<td><button class="ghost" data-acheck="${esc(a.name)}">Check now</button> <button class="ghost" data-adel="${esc(a.name)}" aria-label="Delete alert ${esc(a.name)}">Delete</button></td></tr>`).join('') ||
+        '<tr><td colspan="7" class="note">No alerts yet. Create one above, or use “Create alert…” on the Query tab.</td></tr>') + '</tbody>';
+    $('aEvents').innerHTML = '<thead><tr><th>Time (UTC)</th><th>Alert</th><th>Change</th><th class="n">Value</th><th>Firing for</th></tr></thead><tbody>' +
+      (d.events.map(e => `<tr><td>${esc(e.ts)}</td><td>${esc(e.name)}</td><td>${badge(e.kind === 'resolved' ? 'ok' : e.kind)}</td><td class="n">${e.value == null ? '–' : fmtN(e.value)}</td><td class="wrap">${firingText(e.firing) || esc(e.detail) || '–'}</td></tr>`).join('') ||
+        '<tr><td colspan="5" class="note">No state changes yet.</td></tr>') + '</tbody>';
+  } catch (e) { $('aErr').textContent = e.message; }
+}
+$('aSave').onclick = async () => { $('aErr').textContent = '';
+  try { await api('/api/alerts', { body: { name: $('aName').value, query: $('aQuery').value, op: $('aOp').value, threshold: +$('aThr').value, from: $('aFrom').value, interval_s: +$('aInt').value, webhook: $('aHook').value.trim() } });
+    $('aName').value = ''; loadAlerts(); } catch (e) { $('aErr').textContent = e.message; } };
+$('aTable').addEventListener('click', async e => { const c = e.target.dataset.acheck, d = e.target.dataset.adel;
+  try { if (c) await api('/api/alerts/' + encodeURIComponent(c), { method: 'POST' });
+        if (d && confirm(`Delete alert "${d}"?`)) await api('/api/alerts/' + encodeURIComponent(d), { method: 'DELETE' });
+        if (c || d) loadAlerts(); } catch (err) { $('aErr').textContent = err.message; } });
+async function loadAudit() {
+  const d = await api('/api/audit?limit=300');
+  $('auditNote').textContent = (d.auth ? 'Access tokens are on: each entry shows whose token was used.' : 'Access tokens are off (FASTLOGS_TOKENS not set), so everyone appears as “anonymous”.') + ' Newest first; covers queries, searches, questions, ingest, alert changes and every MCP tool call.';
+  $('auditTable').innerHTML = '<thead><tr><th>Time (UTC)</th><th>Who</th><th>Via</th><th>Action</th><th>Detail</th><th class="n">Rows</th><th class="n">ms</th><th>Result</th></tr></thead><tbody>' +
+    (d.entries.map(a => `<tr><td>${esc(a.ts)}</td><td>${esc(a.who)}</td><td>${esc(a.channel)}</td><td>${esc(a.action)}</td><td class="wrap">${esc(a.detail)}</td><td class="n">${a.rows ?? '–'}</td><td class="n">${a.ms == null ? '–' : a.ms.toFixed(0)}</td><td>${a.ok ? 'ok' : '<span style="color:var(--danger)">failed</span>'}</td></tr>`).join('') ||
+      '<tr><td colspan="8" class="note">Nothing recorded yet.</td></tr>') + '</tbody>';
 }
 function searchTerms(q) {
   const out = [];
@@ -325,9 +417,48 @@ function highlight(msg, terms) {
   const rx = new RegExp('(' + terms.map(t => esc(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
   return h.replace(rx, '<mark>$1</mark>');
 }
-function lineHtml(r, terms, cls) {
-  return `<div class="ln ${cls || ''}"><span class="t">${esc(r[0])}</span><span class="lv ${esc(r[2])}">${esc(r[2])}</span><span class="s" title="${esc(r[3])}">${esc(r[1])}</span><span class="m">${highlight(r[7], terms)}</span></div>`;
+const BASE_IDX = { service: 1, host: 3, status: 4, duration_ms: 5, trace_id: 6 };
+let sCols = ['service'], sOpen = new Set();
+try { const c = JSON.parse(localStorage.getItem('fastlogs.cols') || 'null'); if (Array.isArray(c)) sCols = c.filter(x => typeof x === 'string').slice(0, 8);
+      if (localStorage.getItem('fastlogs.wrap') === '0') $('sWrap').checked = false; } catch {}
+const saveCols = () => { try { localStorage.setItem('fastlogs.cols', JSON.stringify(sCols)); localStorage.setItem('fastlogs.wrap', $('sWrap').checked ? '1' : '0'); } catch {} };
+const cellOf = (r, c) => c in BASE_IDX ? r[BASE_IDX[c]] : (r[8] || {})[c];
+const colsCss = cols => `168px 52px ${cols.map(() => 'minmax(60px, 130px)').join(' ')} minmax(0, 1fr)`;
+function lineHtml(r, terms, cls, cols) {
+  cols = cols || ['service'];
+  return `<div class="ln ${cls || ''}" style="--cols:${colsCss(cols)}"><span class="t">${esc(r[0])}</span><span class="lv ${esc(r[2])}">${esc(r[2])}</span>` +
+    cols.map(c => `<span class="s c" title="${esc(c)}: ${esc(cellOf(r, c) ?? '')}">${esc(cellOf(r, c) ?? '')}</span>`).join('') + `<span class="m">${highlight(r[7], terms)}</span></div>`;
 }
+function headHtml() {
+  return `<div class="ln head" style="--cols:${colsCss(sCols)}"><span>time (UTC)</span><span>level</span>` +
+    sCols.map(c => `<span class="c">${esc(c)}<button data-rmcol="${esc(c)}" title="Remove column ${esc(c)}" aria-label="Remove column ${esc(c)}">×</button></span>`).join('') + '<span>message</span></div>';
+}
+function paintLines(terms) {
+  $('sLines').classList.toggle('nowrap', !$('sWrap').checked);
+  $('sLines').innerHTML = headHtml() + sRows.map((row, i) => lineHtml(row, terms, '', sCols).replace('<div class="ln ', `<div data-i="${i}" class="ln `)).join('');
+}
+let sFieldData = null;
+function paintFields() {
+  const d = sFieldData; if (!d) { $('sFields').innerHTML = ''; return; }
+  $('sFields').innerHTML = `<h3>Fields <span class="note" style="text-transform:none;letter-spacing:0">· newest ${d.sample_size.toLocaleString()} matching lines</span></h3>` + d.fields.map(f => {
+    const max = Math.max(1, ...f.top.map(t => t[1])), open = sOpen.has(f.name), on = sCols.includes(f.name);
+    return `<div class="fld"><div class="fh"><button class="fn" data-fopen="${esc(f.name)}" title="${f.distinct} distinct values; click to ${open ? 'hide' : 'show'} top values" aria-expanded="${open}">${esc(f.name)}</button>` +
+      `<span class="pc" title="share of sampled lines that have this field">${f.coverage_pct}%</span>` +
+      (f.name === 'level' ? '' : `<button class="col ${on ? 'on' : ''}" data-fcol="${esc(f.name)}" title="${on ? 'Remove from' : 'Show as'} column" aria-pressed="${on}">${on ? '✓' : '+'}</button>`) + '</div>' +
+      (open ? `<div class="fv">${f.top.map(([v, c]) => `<div class="v"><span title="${esc(v)}">${esc(v)}</span><b>${c.toLocaleString()}</b>` +
+        `<button data-ff="${esc(f.name)}" data-fv="${esc(v)}" title="Only ${esc(f.name)}=${esc(v)}" aria-label="Filter for ${esc(f.name)}=${esc(v)}">+</button>` +
+        `<button data-ff="${esc(f.name)}" data-fv="${esc(v)}" data-neg="1" title="Exclude ${esc(f.name)}=${esc(v)}" aria-label="Exclude ${esc(f.name)}=${esc(v)}">−</button>` +
+        `<div class="bar" style="width:${(100 * c / max).toFixed(0)}%"></div></div>`).join('')}${f.distinct > f.top.length ? `<div class="note">${f.distinct - f.top.length} more values in the sample</div>` : ''}</div>` : '') + '</div>';
+  }).join('');
+}
+const termFor = (f, v) => `${f}=${/^[\w.\-]+$/.test(v) ? v : '"' + String(v).replace(/"/g, '') + '"'}`;
+$('sFields').addEventListener('click', e => {
+  const o = e.target.closest('[data-fopen]'), c = e.target.closest('[data-fcol]'), v = e.target.closest('[data-ff]');
+  if (o) { sOpen.has(o.dataset.fopen) ? sOpen.delete(o.dataset.fopen) : sOpen.add(o.dataset.fopen); paintFields(); }
+  else if (c) { const n = c.dataset.fcol; sCols = sCols.includes(n) ? sCols.filter(x => x !== n) : [...sCols, n].slice(-8); saveCols(); paintFields(); paintLines(searchTerms($('q').value)); }
+  else if (v) { const t = (v.dataset.neg ? 'NOT ' : '') + termFor(v.dataset.ff, v.dataset.fv); if (!$('q').value.includes(t)) $('q').value = ($('q').value + ' ' + t).trim(); $('qBtn').onclick(); }
+});
+$('sWrap').onchange = () => { saveCols(); $('sLines').classList.toggle('nowrap', !$('sWrap').checked); };
 function drawHist(h, range) {
   const step = h.interval_s * 1000, x0 = Math.floor(range.from_ms / step) * step, x1 = range.to_ms, n = Math.max(1, Math.ceil((x1 - x0) / step));
   const buckets = new Map(); for (const [t, lvl, c] of h.rows) { const k = parseT(t); if (!buckets.has(k)) buckets.set(k, {}); buckets.get(k)[lvl] = c; }
@@ -364,13 +495,14 @@ async function doSearch(older) {
       drawHist(r.histogram, r.range); drawFacets(r.facets);
       $('sStats').dataset.total = `<span><b>${r.total.toLocaleString()}</b>matching lines</span>`; $('sStats').dataset.agg = `<span><b>${r.timings_ms.histogram.toFixed(0)} ms</b>timeline + filters</span>`; paintStats();
     }).catch(e => { if (seq === sSeq) $('sErr').textContent = e.message; });
+    api('/api/fields', { body: { q, from: body.from, to: body.to } }).then(d => { if (seq !== sSeq) return; sFieldData = d; paintFields(); }).catch(() => {});
   }
   try {
     const last = sRows[sRows.length - 1];
     const r = await api('/api/search', { body: { ...body, parts: ['lines'], before: older && last ? { ts: last[0], trace_id: last[6] } : null } });
     if (seq !== sSeq) return;
     sRows = sRows.concat(r.lines.rows);
-    $('sLines').hidden = !sRows.length; $('sLines').innerHTML = sRows.map((row, i) => lineHtml(row, terms).replace('<div class="ln ', `<div data-i="${i}" class="ln `)).join('');
+    $('sLines').hidden = !sRows.length; paintLines(terms);
     $('sMore').hidden = !r.lines.has_more; $('sNote').textContent = sRows.length ? `${sRows.length.toLocaleString()} newest lines shown` : 'No matching lines in this time range.';
     if (!older) { $('sStats').dataset.lines = `<span><b>${r.timings_ms.lines.toFixed(0)} ms</b>first ${r.lines.rows.length} lines</span><span><b>${(performance.now() - t0).toFixed(0)} ms</b>round trip</span><span><b>${fmtN(r.lines.rows_scanned)}</b>rows scanned</span>`; paintStats(); }
   } catch (e) { if (seq === sSeq) { $('sErr').textContent = e.message; $('sStats').innerHTML = ''; } }
@@ -388,15 +520,21 @@ $('sLines').addEventListener('click', async e => {
       box.innerHTML = c.rows.map(x => lineHtml(x, [], x[0] === r[0] && x[6] === r[6] ? 'anchor' : '')).join('') || '<div class="ln">no other lines</div>';
       box.querySelector('.anchor')?.scrollIntoView({ block: 'center' }); } catch (err) { box.textContent = err.message; }
     return; }
+  const rm = e.target.closest('[data-rmcol]');
+  if (rm) { sCols = sCols.filter(x => x !== rm.dataset.rmcol); saveCols(); paintFields(); paintLines(searchTerms($('q').value)); return; }
   const ln = e.target.closest('.ln[data-i]'); if (!ln) return;
   if (ln.nextElementSibling?.classList.contains('detail')) { ln.nextElementSibling.remove(); return; }
   const r = sRows[ln.dataset.i], d = document.createElement('div'); d.className = 'detail';
-  d.innerHTML = `<dl>${['time (UTC)', 'service', 'level', 'host', 'status', 'duration_ms', 'trace_id', 'message'].map((k, i) => `<dt>${k}</dt><dd>${esc(r[i])}</dd>`).join('')}</dl>` +
+  d.innerHTML = `<dl>${['time (UTC)', 'service', 'level', 'host', 'status', 'duration_ms', 'trace_id', 'message'].map((k, i) => `<dt>${k}</dt><dd>${esc(r[i])}</dd>`).join('')}` +
+    Object.entries(r[8] || {}).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl>' +
     `<button class="ghost" data-ctx="${ln.dataset.i}">Show ±30 s on ${esc(r[3])}</button><div class="ctx" hidden></div>`;
   ln.after(d);
 });
 $('tabSearch').onclick = () => { setMode('search'); if (!sRows.length) $('qBtn').onclick(); };
 $('tabQuery').onclick = () => { setMode('query'); if (!$('stats').innerHTML) run(); };
+$('tabAlerts').onclick = () => setMode('alerts');
+$('tabAudit').onclick = () => setMode('audit');
+$('mkAlert').onclick = () => { $('aQuery').value = $('sql').value.replace(/\s+/g, ' ').trim(); if ($('viewName').value) $('aName').value = $('viewName').value; setMode('alerts'); $('aName').focus(); };
 
 PRESETS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { setRange('now-' + p, 'now'); go(); }; $('presets').appendChild(b); });
 async function ask() {

@@ -81,7 +81,7 @@ filters take 9–210 ms. How it stays fast:
 What is over a second: counting every hit across a full year for a phrase (1.3 s) or a field
 extracted from the message at search time (2.3 s), and proving a term appears nowhere in a year
 (1.0 s). The lines themselves are still on screen in ~50–130 ms in the first two cases.
-`ui_test_search.js` clicks through the tab in a headless browser (11 checks).
+`ui_test_search.cjs` clicks through the tab in a headless browser (11 checks).
 
 **First-ever searches.** The table above is warm (each search repeated). On a denser dataset (62 M
 rows in 7 days, ~9 M rows/day), searching words never used before in the process:

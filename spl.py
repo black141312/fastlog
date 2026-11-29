@@ -362,8 +362,8 @@ class Compiler:
         if name not in self.fields:
             if not self.raw_scope or not re.fullmatch(r"[A-Za-z_][\w.]*", name):
                 raise SplError(f"unknown field {name!r} (available: {', '.join(self.fields)})")
-            rx = r"(?:^|[\s,;&?])" + re.escape(name) + r'="?([^\s",;&]+)'
-            self.extras[name] = f"nullIf(extract(message, {q(rx)}), '')"
+            # key=value pairs are parsed once at ingest into the `attrs` map; no regex at query time
+            self.extras[name] = f"nullIf(attrs[{q(name)}], '')"
             self.fields[name] = "x"
         if self.inbase:
             return (BASE_COLS[name][0] if name in BASE_COLS else self.extras[name]), self.fields[name]
@@ -523,8 +523,8 @@ class Compiler:
         if typ == "time":
             return f"({N((sql, typ))} {op} {val if numeric else q(val)})"
         cond = f"({S((sql, typ))} {op} {q(val)})"
-        if typ == "x" and not neg and self.inbase and re.fullmatch(r"[A-Za-z0-9]+", val):
-            cond = f"(hasToken(message, {q(val.lower())}) AND {cond})"     # index prefilter for extracted fields
+        if typ == "x" and not neg and self.inbase and name not in BASE_COLS:
+            cond = f"(attrs[{q(name)}] = {q(val)})"     # plain map lookup: can use the bloom-filter index on values
         return cond
 
     def s_or(self, p):
@@ -1006,7 +1006,11 @@ class Compiler:
                 raise SplError("patterns syntax: patterns [by field, ...] [limit=N]")
         if "message" not in self.fields or "_time" not in self.fields:
             raise SplError("patterns needs the raw events (message and _time)")
-        self.add_col("pattern", f"replaceRegexpAll(`message`, {q(PATTERN_MASK)}, '\\\\1<*>')", "str")
+        if self.raw_scope and self.events and "pattern" not in self.fields:
+            self.extras["pattern"] = "pattern"          # template stored at ingest: a plain group-by
+            self.fields["pattern"] = "str"
+        else:
+            self.add_col("pattern", f"replaceRegexpAll(`message`, {q(PATTERN_MASK)}, '\\\\1<*>')", "str")
         keys = by + ["pattern"]
         extra = "".join(f", argMax({ident(f)}, `_time`) AS {ident('sample_' + f)}" for f in ("host", "trace_id")
                         if f in self.fields and f not in by)

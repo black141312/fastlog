@@ -34,7 +34,16 @@ SCHEMA = [
         duration_ms UInt32 CODEC(T64, ZSTD(1)),
         trace_id    String CODEC(ZSTD(1)),
         message     String CODEC(ZSTD(3)),
-        INDEX idx_message message TYPE text(tokenizer = 'splitByNonAlpha', preprocessor = lower(message))
+        -- Work done once at ingest instead of on every query:
+        -- key=value pairs from the message become a typed lookup column ...
+        attrs       Map(LowCardinality(String), String) MATERIALIZED mapFromArrays(
+                        extractAllGroupsHorizontal(message, ATTR_RX_SQL)[1],
+                        extractAllGroupsHorizontal(message, ATTR_RX_SQL)[2]),
+        -- ... and the message template (numbers / ids masked) is stored for pattern grouping.
+        pattern     LowCardinality(String) MATERIALIZED replaceRegexpAll(message, PATTERN_MASK_SQL, PATTERN_REPL_SQL),
+        INDEX idx_message message TYPE text(tokenizer = 'splitByNonAlpha', preprocessor = lower(message)),
+        INDEX idx_attr_values mapValues(attrs) TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_trace trace_id TYPE bloom_filter(0.01) GRANULARITY 1
     )
     ENGINE = MergeTree
     PARTITION BY toDate(ts)
@@ -113,12 +122,27 @@ SCHEMA = [
     """,
 ]
 
+from spl import PATTERN_MASK, q as _q  # noqa: E402
+
+ATTR_RX = r'(?:^|[\s,;&?])([A-Za-z_][\w.]*)="?([^\s",;&]+)'      # key=value pairs inside a message
+SCHEMA[0] = (SCHEMA[0].replace("PATTERN_MASK_SQL", _q(PATTERN_MASK)).replace("PATTERN_REPL_SQL", _q(r"\1<*>"))
+             .replace("ATTR_RX_SQL", _q(ATTR_RX)))
+# Bring a logs table created before these columns existed up to date (old parts compute them on read).
+_m = re.search(r"(attrs\s+Map.*?)\n\s*INDEX idx_message.*?\n(.*?)\n\s*\)\s*ENGINE", SCHEMA[0], re.S)
+_cols = re.sub(r"--[^\n]*\n", "", _m.group(1))
+UPGRADES = (["ALTER TABLE logs ADD COLUMN IF NOT EXISTS " + c.strip().rstrip(",")
+             for c in re.split(r",\n\s*(?=attrs|pattern)", _cols.strip()) if c.strip()]
+            + ["ALTER TABLE logs ADD " + i.strip().rstrip(",").replace("INDEX ", "INDEX IF NOT EXISTS ", 1)
+               for i in _m.group(2).split("\n") if i.strip().startswith("INDEX")])
+
 SCHEMA_DOC = """\
 Tables (ClickHouse SQL dialect):
 
 logs  -- raw events, ORDER BY (service, level, ts), partitioned by day
   ts DateTime64(3,'UTC'), service, level (DEBUG|INFO|WARN|ERROR), host,
   status UInt16, duration_ms UInt32, trace_id String, message String
+  attrs Map(String,String) -- key=value pairs parsed from the message at ingest: attrs['user'], attrs['bytes']
+  pattern String           -- the message with numbers/ids masked as <*>, computed at ingest
   full-text: hasToken(message, 'word') uses the inverted index (case-insensitive; pass the word in lower case)
 
 logs_1h  -- same columns as logs_1m but per hour (column `hour`): use for ranges of weeks to a year
@@ -236,7 +260,11 @@ class Engine:
         self.ch = HttpSession(url) if url else session.Session(str(data_dir / "clickhouse"))
         for ddl in SCHEMA:
             self.ch.query(ddl)
+        if not self.cluster:
+            for ddl in UPGRADES:
+                self.ch.query(ddl)
         self._backfill_rollups()
+        self.meta_lock = threading.Lock()      # guards the SQLite file (views, alerts, audit) in every mode
         self.meta = sqlite3.connect(data_dir / "views.sqlite", check_same_thread=False)
         self.meta.execute(
             "CREATE TABLE IF NOT EXISTS views (name TEXT PRIMARY KEY, sql TEXT NOT NULL, "
@@ -477,8 +505,31 @@ class Engine:
             # A minute is "hot" when its error rate is far above the typical minute (so a short
             # incident is caught even if the whole-range average barely moves).
             typical = median([100 * x[2] / x[1] for x in (base or cur) if x[1]])
-            hot = [x for x in cur if x[1] and x[2] >= 5 and 100 * x[2] / x[1] > max(3 * typical, typical + 5)]
-            status = "spiking" if hot else "elevated" if errors >= 20 and rate >= 1.3 * brate and rate - brate >= 0.5 else "normal"
+
+            def is_hot(x):   # far above the typical rate AND more errors than chance explains at this volume
+                expected = x[1] * typical / 100
+                return (x[1] and x[2] >= 5 and 100 * x[2] / x[1] > max(3 * typical, typical + 5)
+                        and x[2] > expected + 4 * max(expected, 1) ** 0.5)
+
+            def burst(minutes):
+                """Largest group of flagged minutes that sit close together (gaps <= 3 min). A lone odd
+                minute is noise, not an incident, and must not stretch the window (found by eval_debug.py)."""
+                groups, run = [], []
+                for x in minutes:
+                    if run and x[0] - run[-1][0] > 4 * 60000:
+                        groups.append(run)
+                        run = []
+                    run.append(x)
+                groups.append(run)
+                best = max(groups, key=len)
+                return best if len(best) >= 2 else []
+
+            hot = burst([x for x in cur if is_hot(x)])
+            # Latency: minutes whose average duration is far above the typical minute, errors or not.
+            typ_ms = median([x[3] / x[1] for x in (base or cur) if x[1]])
+            slow = burst([x for x in cur if x[1] >= 20 and x[3] / x[1] > max(3 * typ_ms, typ_ms + 100)])
+            status = ("spiking" if hot else "slow" if slow else
+                      "elevated" if errors >= 20 and rate >= 1.3 * brate and rate - brate >= 0.5 else "normal")
             d = {
                 "service": name, "status": status, "events": total, "errors": errors,
                 "error_rate_pct": round(rate, 2), "baseline_error_rate_pct": round(brate, 2),
@@ -496,6 +547,15 @@ class Engine:
                     "spike_avg_duration_ms": round(sum(x[3] for x in hot) / sum(x[1] for x in hot), 1),
                     "_win": (max(f, hot[0][0]), min(t, hot[-1][0] + 60000)),
                 })
+            if slow:
+                d.update({
+                    "slow_from": iso(max(f, slow[0][0])), "slow_to": iso(min(t, slow[-1][0] + 60000)), "slow_minutes": len(slow),
+                    "peak_minute_avg_duration_ms": round(max(x[3] / x[1] for x in slow), 1),
+                    "typical_minute_avg_duration_ms": round(typ_ms, 1),
+                })
+                d.setdefault("_win", (max(f, slow[0][0]), min(t, slow[-1][0] + 60000)))
+                if not hot:
+                    d["_excess"] = sum(x[3] - x[1] * typ_ms for x in slow) / 1000
             services.append(d)
         services.sort(key=lambda s: (s["status"] == "normal", -s["_excess"]))
         flagged = [s for s in services if s["status"] != "normal"]
@@ -512,6 +572,8 @@ class Engine:
                 f"error rate peaked at {top['peak_error_rate_pct']}% (typical minute {top['typical_minute_error_rate_pct']}%) "
                 f"between {top['spike_from']} and {top['spike_to']} UTC, avg latency {top['spike_avg_duration_ms']} ms then "
                 f"vs {top['baseline_avg_duration_ms']} ms baseline" if "spike_from" in top else
+                f"slow without extra errors: average latency peaked at {top['peak_minute_avg_duration_ms']} ms (typical minute "
+                f"{top['typical_minute_avg_duration_ms']} ms) between {top['slow_from']} and {top['slow_to']} UTC" if "slow_from" in top else
                 f"error rate {top['error_rate_pct']}% vs {top['baseline_error_rate_pct']}% in the previous period")
                        + (f"; top pattern: {top['top_error_patterns'][0]['pattern']}" if top.get("top_error_patterns") else "")
                        + (f". {len(flagged) - 1} other service(s) also above baseline." if len(flagged) > 1 else "."))
@@ -520,18 +582,52 @@ class Engine:
         return {
             "summary": summary,
             "compared_with": "the equal-length period immediately before the requested range; a minute counts as a "
-                             "spike when its error rate is >3x (and >5 points above) the typical minute",
+                             "spike when its error rate is >3x (and >5 points above) the typical minute and beyond chance for "
+                             "its volume; at least two such minutes are needed. 'slow' = two or more minutes with average "
+                             "latency >3x typical",
             "services": services,
             "next_steps": ["log_context(at=<last_seen>, host=<sample_host>) for the lines around a failure",
                            "find_errors(service=..., time_from=<spike_from>, time_to=<spike_to>) for every pattern",
                            "timeseries(metric='error_rate_pct', group_by='service') for the chart"],
         }
 
+    # ---- ingest: POST your own log lines (the POC's stand-in for a collector) ----
+    def ingest(self, events: list) -> dict:
+        """Append log events. Each is an object with `message` and optionally ts (ISO-8601 or epoch
+        seconds/millis; default now), service, level, host, status, duration_ms, trace_id.
+        key=value fields, the pattern and all rollups are derived automatically on insert."""
+        if not isinstance(events, list) or not events:
+            raise QueryError("send a JSON array of events, or {\"events\": [...]}")
+        if len(events) > 10000:
+            raise QueryError("at most 10,000 events per request")
+        now_ms = int(time.time() * 1000)
+        lines = []
+        for i, ev in enumerate(events):
+            if isinstance(ev, str):
+                ev = {"message": ev}
+            if not isinstance(ev, dict) or not str(ev.get("message", "")).strip():
+                raise QueryError(f"event {i}: needs a non-empty `message`")
+            try:
+                ms = parse_time(ev["ts"], now_ms) if ev.get("ts") not in (None, "") else now_ms
+                row = {
+                    "ts": datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.") + f"{ms % 1000:03d}",
+                    "service": str(ev.get("service", "unknown"))[:200], "level": str(ev.get("level", "INFO")).upper()[:20],
+                    "host": str(ev.get("host", ""))[:200], "status": max(0, min(int(ev.get("status", 0) or 0), 65535)),
+                    "duration_ms": max(0, min(int(ev.get("duration_ms", 0) or 0), 4294967295)),
+                    "trace_id": str(ev.get("trace_id", ""))[:200], "message": str(ev["message"])[:65536],
+                }
+            except (TypeError, ValueError) as e:
+                raise QueryError(f"event {i}: {e}") from None
+            lines.append(json.dumps(row, ensure_ascii=False))
+        self.raw("INSERT INTO logs (ts, service, level, host, status, duration_ms, trace_id, message) FORMAT JSONEachRow\n"
+                 + "\n".join(lines), "Null")
+        return {"ingested": len(lines)}
+
     # ---- log search (the Search tab): newest lines + hit timeline + facets ----
     SEARCH_WINDOWS = [900, 3600, 6 * 3600, 86400, 7 * 86400, 30 * 86400]   # seconds, newest first
 
     def search(self, text: str = "", time_from="now-1h", time_to="now", limit: int = 100, before: dict | None = None,
-               parts=("lines", "histogram", "facets")) -> dict:
+               parts=("lines", "histogram", "facets"), _max: int = 1000) -> dict:
         """Plain log search. `text` uses search syntax only (words, "phrases", field=value, AND/OR/NOT).
 
         lines      newest-first, found by scanning backwards in growing time windows so a common term
@@ -552,7 +648,7 @@ class Engine:
         if t <= f:
             raise QueryError("time range is empty: 'to' must be after 'from'")
         cond = " AND ".join(w for w in c.base_where if w != "1") or "1"
-        limit = max(1, min(int(limit), 1000))
+        limit = max(1, min(int(limit), _max))
         out: dict = {"range": {"from_ms": f, "to_ms": t}, "timings_ms": {}}
 
         if "lines" in parts:
@@ -564,7 +660,7 @@ class Engine:
                     raise QueryError("bad paging cursor")
                 page = f" AND (ts, trace_id) < (toDateTime64({q(before['ts'])}, 3, 'UTC'), {q(before.get('trace_id', ''))})"
                 hi = min(t, parse_time(before["ts"].replace(" ", "T") + "Z") + 1)
-            sql = ("SELECT ts, service, level, host, status, duration_ms, trace_id, message FROM logs\n"
+            sql = ("SELECT ts, service, level, host, status, duration_ms, trace_id, message, attrs FROM logs\n"
                    f"WHERE $__timeFilter(ts) AND ({cond}){page}\nORDER BY ts DESC, trace_id DESC LIMIT ")
             rows, cols, scanned, windows = [], [], 0, 0
             for size in self.SEARCH_WINDOWS + [None]:
@@ -621,6 +717,32 @@ class Engine:
             out["total"] = sum(n for _, n in out["facets"]["level"])
         return out
 
+    def fields(self, text: str = "", time_from="now-1h", time_to="now", sample: int = 2000) -> dict:
+        """Field sidebar for the Search tab: every field seen in the newest `sample` matching lines
+        (table columns and key=value fields from the message), how many lines have it, and its top values."""
+        t0 = time.perf_counter()
+        r = self.search(text, time_from, time_to, limit=min(int(sample), 5000), parts=("lines",), _max=5000)
+        rows = r["lines"]["rows"]
+        stats: dict[str, dict] = {}
+
+        def add(name, kind, value):
+            f = stats.setdefault(name, {"name": name, "kind": kind, "n": 0, "values": {}})
+            f["n"] += 1
+            f["values"][value] = f["values"].get(value, 0) + 1
+
+        for row in rows:
+            for i, name in ((1, "service"), (2, "level"), (3, "host"), (4, "status")):
+                add(name, "column", row[i])
+            for k, v in (row[8] or {}).items():
+                add(k, "extracted", v)
+        out = []
+        for f in stats.values():
+            top = sorted(f["values"].items(), key=lambda kv: -kv[1])[:8]
+            out.append({"name": f["name"], "kind": f["kind"], "coverage_pct": round(100 * f["n"] / len(rows), 1),
+                        "distinct": len(f["values"]), "top": [[v, c] for v, c in top]})
+        out.sort(key=lambda f: (f["kind"] != "column", -f["coverage_pct"], f["name"]))
+        return {"sample_size": len(rows), "fields": out, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+
     # ---- plain-English questions ----
     def names(self) -> tuple[list[str], list[str]]:
         """Known service and host names (cached 5 minutes) so questions can refer to them."""
@@ -646,7 +768,7 @@ class Engine:
         if chart not in ("auto", "line", "bar", "table"):
             raise QueryError("chart must be auto|line|bar|table")
         self.query(sql, time_from, time_to, limit=1)  # validate before saving
-        with self.lock:
+        with self.meta_lock:
             self.meta.execute(
                 "INSERT INTO views VALUES (?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
                 "sql=excluded.sql, chart=excluded.chart, time_from=excluded.time_from, time_to=excluded.time_to",
@@ -656,7 +778,7 @@ class Engine:
         return self.get_view(name)
 
     def list_views(self) -> list[dict]:
-        with self.lock:
+        with self.meta_lock:
             cur = self.meta.execute("SELECT name, sql, chart, time_from, time_to, created_at FROM views ORDER BY name")
             return [dict(zip(("name", "sql", "chart", "time_from", "time_to", "created_at"), r)) for r in cur]
 
@@ -667,7 +789,7 @@ class Engine:
         return v
 
     def delete_view(self, name: str) -> bool:
-        with self.lock:
+        with self.meta_lock:
             n = self.meta.execute("DELETE FROM views WHERE name = ?", (name,)).rowcount
             self.meta.commit()
         return n > 0

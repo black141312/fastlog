@@ -1,0 +1,27 @@
+// Browser click-through of the Alerts and Audit tabs: node ui_test_alerts.cjs [screenshot.png]  (server on :8765, tokens off)
+const { chromium } = require('playwright');
+(async () => { const b = await chromium.launch(); const p = await b.newPage({ deviceScaleFactor: 2, viewport: { width: 1400, height: 900 } });
+  const errs=[]; p.on('pageerror', e => errs.push(e.message)); p.on('dialog', d => d.accept()); const ok=(n,c)=>console.log((c?'PASS ':'FAIL ')+n);
+  await p.goto('http://127.0.0.1:8765/'); await p.waitForSelector('#stats b');
+  await p.fill('#sql', 'status>=500 | stats count by service'); await p.click('#run'); await p.waitForTimeout(500);
+  await p.click('#mkAlert');
+  ok('"Create alert…" carries the query to the Alerts tab', await p.isVisible('#alertsView') && (await p.inputValue('#aQuery')).includes('stats count by service'));
+  await p.fill('#aName', 'ui 5xx by service'); await p.selectOption('#aFrom', 'now-15m'); await p.fill('#aThr', '1'); await p.fill('#aInt', '5'); await p.click('#aSave');
+  await p.waitForSelector('#aTable td:text("ui 5xx by service")');
+  ok('alert appears with a state badge', /FIRING|OK/.test(await p.textContent('#aTable')));
+  ok('firing groups are listed', /=/.test(await p.locator('#aTable tbody tr', { hasText: 'ui 5xx by service' }).locator('td').nth(3).textContent()));
+  ok('time-range bar is hidden on the Alerts tab', !(await p.isVisible('#rangeBar')));
+  await p.fill('#aName', 'bad'); await p.fill('#aQuery', '| nosuchcommand'); await p.click('#aSave'); await p.waitForTimeout(400);
+  ok('bad alert query shows the error', (await p.textContent('#aErr')).includes('unsupported SPL command'));
+  await p.waitForTimeout(600); if (process.argv[2]) await p.screenshot({ path: process.argv[2] });
+  ok('history shows the state change', (await p.textContent('#aEvents')).includes('ui 5xx by service'));
+  await p.click('#tabAudit'); await p.waitForSelector('#auditTable tbody tr');
+  const audit = await p.textContent('#auditTable');
+  ok('audit lists the query and the alert creation', audit.includes('create_alert') && audit.includes('query') && audit.includes('anonymous'));
+  ok('audit says tokens are off', (await p.textContent('#auditNote')).includes('off'));
+  await p.click('#tabAlerts'); await p.click('[data-adel="ui 5xx by service"]'); await p.waitForTimeout(600);
+  ok('alert deleted', !(await p.textContent('#aTable')).includes('ui 5xx by service'));
+  await p.click('#tabQuery'); ok('query tab still works', await p.isVisible('#sql') && await p.isVisible('#rangeBar'));
+  const m = await b.newPage({ viewport: { width: 390, height: 800 } }); await m.goto('http://127.0.0.1:8765/'); await m.waitForSelector('#stats b'); await m.click('#tabAlerts'); await m.waitForTimeout(400);
+  ok('no horizontal scroll at phone width', await m.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+  console.log('js errors', errs); await b.close(); })();

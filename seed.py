@@ -4,6 +4,7 @@ Data ends at "now" so relative ranges (now-15m ...) work. A fake incident
 (payments 5xx + latency spike, ~2h ago for 20 min) makes the charts worth looking at.
 """
 import os
+import re
 import sys
 import time
 
@@ -13,8 +14,12 @@ from engine import DEFAULT_VIEWS, Engine
 RATE = int(os.environ.get("FASTLOGS_LIVE_RATE", "82"))  # rows/s of the live synthetic stream (82 ~ 50M rows / 7 days)
 
 
-def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: int = 0, inc_hi: int = 0) -> None:
-    """Insert n synthetic rows with ts uniformly in [lo, lo + span_ms) (epoch millis)."""
+def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: int = 0, inc_hi: int = 0,
+                 inc_service: str = "payments", inc_err: int = 450, inc_slow: float = 9) -> None:
+    """Insert n synthetic rows with ts uniformly in [lo, lo + span_ms) (epoch millis).
+    Between inc_lo and inc_hi, inc_service gets inc_err errors per 1000 rows and inc_slow x latency."""
+    if not re.fullmatch(r"[a-z-]+", inc_service):
+        raise ValueError("bad service name")
     eng.raw(f"""
     INSERT INTO logs
     SELECT
@@ -25,7 +30,7 @@ def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: 
         multiIf(is_err, [500, 502, 503, 504][1 + h % 4],
                 r < 90, [400, 401, 404, 429][1 + h % 4],
                 [200, 200, 200, 201, 204][1 + h % 5]) AS status,
-        toUInt32(least(60000, exp(3.4 + 0.9 * norm) * if(incident, 9, 1) * if(service = 'search', 2.5, 1))) AS duration_ms,
+        toUInt32(least(60000, exp(3.4 + 0.9 * norm) * if(incident, {float(inc_slow)}, 1) * if(service = 'search', 2.5, 1))) AS duration_ms,
         lower(hex(h)) AS trace_id,
         multiIf(
             is_err, concat(['upstream timeout calling ', 'connection refused to ', 'deadlock detected writing ',
@@ -46,8 +51,8 @@ def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: 
              'search', 'search', 'inventory', 'notifications', 'billing'][1 + bitShiftRight(h, 3) % 13] AS service,
             bitShiftRight(h, 24) % 1000 AS r,
             randNormal(0, 1) AS norm,
-            service = 'payments' AND t_ms BETWEEN {inc_lo} AND {inc_hi} AS incident,
-            r < if(incident, 450, 18) AS is_err
+            service = '{inc_service}' AND t_ms BETWEEN {inc_lo} AND {inc_hi} AS incident,
+            r < if(incident, {int(inc_err)}, 18) AS is_err
         FROM numbers_mt({n})
     )
     """, "Null")

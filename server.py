@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import functools
+import hmac
 import json
 import os
 import threading
@@ -18,6 +20,7 @@ from mcp.server.mcpserver import MCPServer
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 
+from alerts import AlertError, Alerts
 from engine import SCHEMA_DOC, Engine, QueryError
 from seed import RATE, insert_chunk
 
@@ -27,6 +30,35 @@ BASE_URL = os.environ.get("FASTLOGS_URL", f"http://{HOST}:{PORT}")
 WEB = Path(__file__).parent / "web"
 
 eng = Engine()
+alerts = Alerts(eng)
+
+# Access control: FASTLOGS_TOKENS="alice:secret1,claude:secret2" (or FASTLOGS_TOKEN=secret) makes every
+# /api and /mcp request require `Authorization: Bearer <secret>`; the name is what the audit log records.
+TOKENS = dict(t.split(":", 1) for t in os.environ.get("FASTLOGS_TOKENS", "").split(",") if ":" in t)
+if os.environ.get("FASTLOGS_TOKEN"):
+    TOKENS["user"] = os.environ["FASTLOGS_TOKEN"]
+WHO = contextvars.ContextVar("who", default="anonymous")
+
+
+def audited(channel: str, action: str, detail, fn):
+    """Run fn, record who did what, how long it took and how many rows came back."""
+    t0 = time.perf_counter()
+    ok, rows = True, None
+    try:
+        out = fn()
+        if isinstance(out, dict):
+            ok = "error" not in out
+            rows = out.get("row_count", len(out["rows"]) if isinstance(out.get("rows"), list) else None)
+        return out
+    except Exception:
+        ok = False
+        raise
+    finally:
+        try:
+            text = detail if isinstance(detail, str) else json.dumps(detail, default=str)
+            alerts.audit(WHO.get(), channel, action, text, rows, round((time.perf_counter() - t0) * 1000, 1), ok)
+        except Exception as e:      # never let bookkeeping break a request
+            print("audit failed:", str(e)[:200], flush=True)
 mcp = MCPServer(
     "fastlogs",
     instructions=(
@@ -65,10 +97,12 @@ def tool(fn):
     """Register an MCP tool; QueryError becomes a readable result so the model can self-correct."""
     @functools.wraps(fn)
     def wrapper(*a, **kw):
-        try:
-            return fn(*a, **kw)
-        except QueryError as e:
-            return {"error": str(e)}
+        def run():
+            try:
+                return fn(*a, **kw)
+            except (QueryError, AlertError) as e:
+                return {"error": str(e)}
+        return audited("mcp", fn.__name__, kw or list(a), run)
     return mcp.tool()(wrapper)
 
 
@@ -152,6 +186,29 @@ def ask_logs(question: str, max_rows: int = 100) -> dict:
 
 
 @tool
+def list_alerts() -> list[dict]:
+    """Alerts and their current state (ok / firing / error), what is firing (label -> value), the last value
+    and when each was last checked. Check this first when asked "is anything alerting?"."""
+    return alerts.list()
+
+
+@tool
+def create_alert(name: str, query: str, op: str = ">", threshold: float = 0, time_from: str = "now-5m",
+                 interval_s: int = 60, webhook: str = "") -> dict:
+    """Create or replace an alert: `query` (SPL or SQL returning a numeric column, e.g.
+    `status>=500 | stats count by service`) is re-run every interval_s seconds over the window
+    time_from..now; it fires for each row whose last numeric column satisfies `op threshold`
+    (op: > >= < <= == !=). `webhook` (optional http URL) receives a JSON POST on every state change."""
+    return alerts.create(name, query, op, threshold, time_from, interval_s, webhook)
+
+
+@tool
+def alert_history(limit: int = 50) -> list[dict]:
+    """Recent alert state changes (firing / resolved / error), newest first."""
+    return alerts.events(limit)
+
+
+@tool
 def splunk_search(query: str, time_from: str = "now-1h", time_to: str = "now", max_rows: int = 100) -> dict:
     """Run a Splunk SPL search, translated to ClickHouse SQL on the fly. Examples:
     `level=ERROR timeout | stats count by service`, `status>=500 | timechart span=1m count by service`,
@@ -189,10 +246,12 @@ def run_view(name: str, time_from: str = "", time_to: str = "", max_rows: int = 
 
 
 # ---------------------------------------------------------------- HTTP API for the UI
-async def _call(fn, *a, **kw):
+async def _call(fn, *a, _audit: str = "", **kw):
     try:
-        return JSONResponse(await anyio.to_thread.run_sync(lambda: fn(*a, **kw)))
-    except QueryError as e:
+        run = (lambda: audited("ui", _audit, [x for x in a if isinstance(x, (str, int, float))], lambda: fn(*a, **kw))) if _audit \
+            else (lambda: fn(*a, **kw))
+        return JSONResponse(await anyio.to_thread.run_sync(run))
+    except (QueryError, AlertError) as e:
         return JSONResponse({"error": str(e)}, status_code=400)
 
 
@@ -205,14 +264,21 @@ async def index(_: Request):
 async def api_query(req: Request):
     b = await req.json()
     return await _call(eng.query, b.get("sql", ""), b.get("from", "now-1h"), b.get("to", "now"),
-                       int(b.get("limit", 5000)))
+                       int(b.get("limit", 5000)), _audit="query")
 
 
 @mcp.custom_route("/api/search", methods=["POST"])
 async def api_search(req: Request):
     b = await req.json()
-    return await _call(eng.search, b.get("q", ""), b.get("from", "now-1h"), b.get("to", "now"),
-                       int(b.get("limit", 100)), b.get("before"), tuple(b.get("parts") or ("lines", "histogram", "facets")))
+    parts = tuple(b.get("parts") or ("lines", "histogram", "facets"))
+    return await _call(eng.search, b.get("q", ""), b.get("from", "now-1h"), b.get("to", "now"), int(b.get("limit", 100)),
+                       b.get("before"), parts, _audit="search" if "lines" in parts and not b.get("before") else "")
+
+
+@mcp.custom_route("/api/fields", methods=["POST"])
+async def api_fields(req: Request):
+    b = await req.json()
+    return await _call(eng.fields, b.get("q", ""), b.get("from", "now-1h"), b.get("to", "now"))
 
 
 @mcp.custom_route("/api/context", methods=["POST"])
@@ -225,7 +291,7 @@ async def api_context(req: Request):
 @mcp.custom_route("/api/ask", methods=["POST"])
 async def api_ask(req: Request):
     b = await req.json()
-    return await _call(eng.ask, b.get("question", ""))
+    return await _call(eng.ask, b.get("question", ""), _audit="ask")
 
 
 @mcp.custom_route("/api/views", methods=["GET", "POST"])
@@ -242,6 +308,35 @@ async def api_view_delete(req: Request):
     return await _call(lambda: {"deleted": eng.delete_view(req.path_params["name"])})
 
 
+@mcp.custom_route("/api/ingest", methods=["POST"])
+async def api_ingest(req: Request):
+    b = await req.json()
+    events = b.get("events") if isinstance(b, dict) else b
+    return await _call(lambda n: eng.ingest(events), len(events) if isinstance(events, list) else 0, _audit="ingest")
+
+
+@mcp.custom_route("/api/alerts", methods=["GET", "POST"])
+async def api_alerts(req: Request):
+    if req.method == "GET":
+        return await _call(lambda: {"alerts": alerts.list(), "events": alerts.events(50)})
+    b = await req.json()
+    return await _call(alerts.create, b.get("name", ""), b.get("query", ""), b.get("op", ">"), float(b.get("threshold", 0)),
+                       b.get("from", "now-5m"), int(b.get("interval_s", 60)), b.get("webhook", ""), _audit="create_alert")
+
+
+@mcp.custom_route("/api/alerts/{name}", methods=["DELETE", "POST"])
+async def api_alert_one(req: Request):
+    name = req.path_params["name"]
+    if req.method == "DELETE":
+        return await _call(lambda n: {"deleted": alerts.delete(n)}, name, _audit="delete_alert")
+    return await _call(alerts.check, name)
+
+
+@mcp.custom_route("/api/audit", methods=["GET"])
+async def api_audit(req: Request):
+    return await _call(lambda: {"entries": alerts.audit_log(int(req.query_params.get("limit", 200))), "auth": bool(TOKENS)})
+
+
 @mcp.custom_route("/api/stats", methods=["GET"])
 async def api_stats(_: Request):
     return await _call(eng.stats)
@@ -252,7 +347,32 @@ async def api_schema(_: Request):
     return JSONResponse({"schema": SCHEMA_DOC})
 
 
-app = mcp.streamable_http_app(stateless_http=True, json_response=True, host=HOST)
+class Auth:
+    """ASGI wrapper: checks the bearer token on /api and /mcp, and tags the request with who is calling."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not (scope["path"].startswith("/api/") or scope["path"].startswith("/mcp")):
+            return await self.inner(scope, receive, send)
+        who = "anonymous"
+        if TOKENS:
+            given = dict(scope["headers"]).get(b"authorization", b"").decode(errors="replace").removeprefix("Bearer ").strip()
+            who = next((name for name, tok in TOKENS.items() if hmac.compare_digest(tok, given)), None)
+            if not who:
+                body = b'{"error": "missing or wrong access token (send Authorization: Bearer <token>)"}'
+                await send({"type": "http.response.start", "status": 401, "headers": [
+                    (b"content-type", b"application/json"), (b"www-authenticate", b"Bearer"), (b"content-length", str(len(body)).encode())]})
+                return await send({"type": "http.response.body", "body": body})
+        token = WHO.set(who)
+        try:
+            await self.inner(scope, receive, send)
+        finally:
+            WHO.reset(token)
+
+
+app = Auth(mcp.streamable_http_app(stateless_http=True, json_response=True, host=HOST))
 
 def live_ingest(period: float = 2.0) -> None:
     """Keep the demo data flowing: backfill the gap since the last row, then append every 2s.
@@ -285,6 +405,7 @@ def warm_up() -> None:
 
 if __name__ == "__main__":
     threading.Thread(target=warm_up, daemon=True).start()
+    alerts.start()
     if os.environ.get("FASTLOGS_LIVE", "1") != "0":
         threading.Thread(target=live_ingest, daemon=True).start()
     print(f"fastlogs UI  {BASE_URL}/\nfastlogs MCP {BASE_URL}/mcp")
