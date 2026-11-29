@@ -56,6 +56,7 @@ def tool(name, args, token="tok-claude"):
 
 
 fails = 0
+STARTED = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
 
 
 def check(name, cond, extra=""):
@@ -116,8 +117,8 @@ try:
     check("alert can be deleted", call("/api/alerts/ops%20test%20errors", method="DELETE")[1].get("deleted") is True)
 
     # ---- audit log: who did what, through which door
-    code, d = call("/api/audit?limit=100")
-    ent = d["entries"]
+    code, d = call("/api/audit?limit=300")
+    ent = [e for e in d["entries"] if e["ts"] >= STARTED]      # only this run: the data dir may hold older history
     who = {(e["who"], e["channel"], e["action"]) for e in ent}
     check("audit records UI actions under the token's name", ("alice", "ui", "query") in who and ("alice", "ui", "ingest") in who, str(sorted(who)))
     check("audit records MCP tool calls under the other token's name", ("claude", "mcp", "splunk_search") in who and ("claude", "mcp", "list_alerts") in who, str(sorted(who)))

@@ -129,6 +129,7 @@ def rules(question: str, services=(), hosts=(), now: float | None = None) -> dic
     time_from, time_to, q = parse_time_phrase(q, now)
     terms, notes, hit = [], [], False
 
+    services, hosts = [x for x in services if x and x.strip()], [x for x in hosts if x and x.strip()]
     for s in sorted(services, key=len, reverse=True):
         if re.search(rf"(?<![\w-]){re.escape(s.lower())}(?![\w-])", q):
             terms.append(f"service={s}")

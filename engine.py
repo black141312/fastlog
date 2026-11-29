@@ -749,7 +749,7 @@ class Engine:
         if time.time() - getattr(self, "_names_at", 0) > 300:
             def col(c):
                 r = json.loads(self.raw(f"SELECT DISTINCT {c} FROM logs_1h_dims WHERE hour > now() - INTERVAL 30 DAY ORDER BY {c} LIMIT 500").data())
-                return [x[0] for x in r["data"]]
+                return [x[0] for x in r["data"] if str(x[0]).strip()]     # ingested lines may have no host
             self._names, self._names_at = (col("service"), col("host")), time.time()
         return self._names
 
