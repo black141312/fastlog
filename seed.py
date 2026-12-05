@@ -14,14 +14,14 @@ from engine import DEFAULT_VIEWS, Engine
 RATE = int(os.environ.get("FASTLOGS_LIVE_RATE", "82"))  # rows/s of the live synthetic stream (82 ~ 50M rows / 7 days)
 
 
-def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: int = 0, inc_hi: int = 0,
-                 inc_service: str = "payments", inc_err: int = 450, inc_slow: float = 9) -> None:
-    """Insert n synthetic rows with ts uniformly in [lo, lo + span_ms) (epoch millis).
-    Between inc_lo and inc_hi, inc_service gets inc_err errors per 1000 rows and inc_slow x latency."""
+def gen_select(n: int, lo: int, span_ms: int, salt: int, inc_lo: int = 0, inc_hi: int = 0,
+               inc_service: str = "payments", inc_err: int = 450, inc_slow: float = 9) -> str:
+    """SELECT producing n synthetic rows (ts, service, level, host, status, duration_ms, trace_id, message)
+    with ts uniformly in [lo, lo + span_ms) (epoch millis). Between inc_lo and inc_hi, inc_service gets
+    inc_err errors per 1000 rows and inc_slow x latency."""
     if not re.fullmatch(r"[a-z-]+", inc_service):
         raise ValueError("bad service name")
-    eng.raw(f"""
-    INSERT INTO logs
+    return f"""
     SELECT
         fromUnixTimestamp64Milli(t_ms, 'UTC') AS ts,
         service,
@@ -55,7 +55,13 @@ def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: 
             r < if(incident, {int(inc_err)}, 18) AS is_err
         FROM numbers_mt({n})
     )
-    """, "Null")
+    """
+
+
+def insert_chunk(eng: Engine, n: int, lo: int, span_ms: int, salt: int, inc_lo: int = 0, inc_hi: int = 0,
+                 inc_service: str = "payments", inc_err: int = 450, inc_slow: float = 9) -> None:
+    """Insert n synthetic rows; see gen_select for the arguments."""
+    eng.raw("INSERT INTO logs" + gen_select(n, lo, span_ms, salt, inc_lo, inc_hi, inc_service, inc_err, inc_slow), "Null")
 
 
 def seed(eng: Engine, rows: int = 20_000_000, days: int = 7) -> None:

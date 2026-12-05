@@ -181,6 +181,51 @@ raise a false alarm or stretch the reported window, and latency-only incidents w
 that roughly doubles or triples from a low base stays under the threshold. This scores the
 detector on synthetic incidents; it says nothing about how well a model reasons from its output.
 
+## Million events per second
+
+`bench_ingest.py` pushes a target rate at the real `logs` table and reports the rate that actually
+landed, whether every row is accounted for, how far writers fell behind, data-part growth, bytes per
+event, and query latency under load against the idle baseline.
+
+On this 4-core container, real ClickHouse 26.11 server, full schema, 4 parallel writers, target 1 M/s:
+
+| | Rows generated in-engine | Batches POSTed over HTTP |
+|---|---:|---:|
+| Achieved | 655 k events/s (65 %) | 504 k events/s (50 %) |
+| Rows stored vs sent | 30 M / 30 M | 30 M / 30 M |
+| Dashboard chart under load, p50 / max | 245 / 376 ms (idle 39) | 521 / 785 ms (idle 158) |
+| Text search under load, p50 / max | 105 / 145 ms (idle 26) | 124 / 192 ms (idle 45) |
+| Disk | 39 bytes/event | 38 bytes/event |
+
+So 1 M/s is **not reached on 4 cores**, nothing is lost, and queries stay under a second while it
+tries. `python bench_ingest.py --breakdown` shows where the ingest CPU goes (3 M rows each):
+
+| Schema | Rows/s | vs plain |
+|---|---:|---:|
+| Plain columns only | 3.05 M | 1.00× |
+| + full-text index | 1.45 M | 0.47× |
+| + fields and pattern parsed per line | 0.51 M | 0.17× |
+| + Bloom indexes | 0.60 M | 0.20× |
+| + three rollups (the real table) | 0.34 M | 0.11× |
+
+Every feature that makes queries fast is paid for at ingest. Reaching 1 M/s takes roughly 3× this
+machine's cores for the full schema (or sharding), or doing the per-line parsing in the collector
+instead of in the database. And mind the volume: at 38 bytes per event, 1 M/s is about **135 GB an
+hour, 3.2 TB a day** on disk for these short synthetic lines; real lines are several times longer.
+
+To run it on your own machine:
+
+```bash
+# 1. a real ClickHouse server (the embedded engine runs one statement at a time)
+curl https://clickhouse.com/ | sh && sudo ./clickhouse install        # or your package manager / Docker
+python cluster/make_cluster.py ./ch 1                                  # starts one server on :8121 with the fastlogs tables
+export FASTLOGS_CLICKHOUSE_URL=http://127.0.0.1:8121
+# 2. the test: raise --writers to about your core count
+python bench_ingest.py --rate 1000000 --seconds 60 --writers 8
+python bench_ingest.py --rate 1000000 --seconds 60 --writers 8 --mode client
+python bench_ingest.py --breakdown
+```
+
 ## Ask in plain English
 
 Nobody has to learn SPL or SQL to get started: type a question in the "Ask" box (or call the
@@ -603,6 +648,7 @@ graph in the UI. Results are trimmed (`max_rows`) to keep the model's context sm
 - `server.py` — web UI + JSON API + MCP tools in one process
 - `seed.py` — synthetic data generator
 - `cluster/make_cluster.py` — local real-ClickHouse server or shard cluster for fan-out tests
+- `bench_ingest.py` — ingest load test (target events/s, query latency under load, cost per schema feature)
 - `bench.py` — latency benchmark; `bench_search.py` — log search; `bench_dashboard.py` — 10 graphs over long ranges; `bench_old.py` — old 1-hour windows; `loadtest.py` — concurrency; `coldtest.py` — cold start; `compare_duckdb.py`
 - `test_real_logs.py`, `load_hdfs.py` — real-log checks (datasets from loghub, not included)
 - `web/index.html` — dependency-free UI (SVG charts)
