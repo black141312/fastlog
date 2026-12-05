@@ -4,6 +4,7 @@ fastlogs tables as local tables plus Distributed tables on top, so the POC's SQL
     python cluster/make_cluster.py <base-dir> <shards>      # needs `clickhouse` on PATH (official package)
     FASTLOGS_CLICKHOUSE_URL=http://127.0.0.1:8121 FASTLOGS_CLUSTER=logs_cluster python seed.py 1e8 30
     python cluster/make_cluster.py <base-dir> stop
+    python cluster/make_cluster.py <base-dir> destroy       # stop, then delete every byte under <base-dir>
 
 shards=1 gives a plain single server (no Distributed layer) for an apples-to-apples baseline; set
 PORT_OFFSET=10 to run it next to a cluster (HTTP 8131 instead of 8121).
@@ -31,10 +32,25 @@ def http(port, sql):
     return urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/", sql.encode()), timeout=600).read().decode()
 
 
-if arg == "stop":
-    for pid in base.glob("node*/server.pid"):
-        subprocess.run(["kill", pid.read_text().strip()], check=False)
-    sys.exit(print("stopped"))
+if arg in ("stop", "destroy"):
+    pids = [p.read_text().strip() for p in base.glob("node*/server.pid")]
+    for pid in pids:
+        subprocess.run(["kill", pid], check=False)
+    if arg == "stop":
+        sys.exit(print("stopped"))
+    for _ in range(120):                                  # wait for the servers to exit before removing their files
+        if not any(subprocess.run(["kill", "-0", pid], capture_output=True).returncode == 0 for pid in pids):
+            break
+        time.sleep(1)
+    else:
+        sys.exit("servers did not stop within 2 minutes; nothing deleted")
+    import shutil
+    nodes = [d for d in base.iterdir()] if base.is_dir() else []
+    if not nodes or any(not (d.is_dir() and d.name.startswith("node") and (d / "config.xml").exists()) for d in nodes):
+        sys.exit(f"{base} does not look like a directory made by this script (expected only node*/ with config.xml); nothing deleted")
+    size = sum(f.stat().st_size for f in base.rglob("*") if f.is_file())
+    shutil.rmtree(base)
+    sys.exit(print(f"stopped and deleted {base} ({size / 1e9:.1f} GB freed)"))
 
 n = int(arg)
 shards = "".join(f"<shard><replica><host>127.0.0.1</host><port>{TCP + i}</port></replica></shard>" for i in range(1, n + 1))

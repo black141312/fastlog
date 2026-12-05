@@ -15,6 +15,9 @@ Two ways of producing load (--mode):
   client   (real server only) pre-built batches are POSTed over HTTP by --writers threads, the way a
            collector would. The server stamps the time and a fresh trace id on every row.
 
+Disk safety: --max-gb N stops the run once it has added N GB; --min-free-pct stops it when the data
+disk gets nearly full. `python cluster/make_cluster.py <dir> destroy` stops the server and deletes its data.
+
 While the load runs, a probe issues a dashboard query, a raw aggregation and a text search once a
 second, and the row count is polled, so the report shows the rate that actually landed, how far
 behind schedule the writers fell, and query latency under load against the idle baseline.
@@ -40,6 +43,8 @@ ap.add_argument("--mode", choices=["engine", "client"], default="engine")
 ap.add_argument("--pool", type=int, default=8, help="client mode: distinct pre-built batches to cycle through")
 ap.add_argument("--breakdown", action="store_true", help="measure what each schema feature costs at ingest, then exit")
 ap.add_argument("--no-probe", action="store_true", help="do not run queries during the load")
+ap.add_argument("--max-gb", type=float, default=0, help="stop early once this run has added this many GB on disk (0 = no cap)")
+ap.add_argument("--min-free-pct", type=float, default=15, help="stop early if the data disk has less than this much free (real server)")
 args = ap.parse_args()
 
 URL = os.environ.get("FASTLOGS_CLICKHOUSE_URL", "").rstrip("/")
@@ -60,6 +65,17 @@ def table_state():
     rows, parts, disk = scalar(f"SELECT sum(rows), count(), sum(bytes_on_disk) FROM {src} WHERE active AND "
                                "database = currentDatabase() AND table IN ('logs', 'logs_local')")
     return int(rows or 0), int(parts or 0), int(disk or 0)
+
+
+def disk_guard():
+    """(GB this server's log tables occupy including parts awaiting cleanup, % free on its fullest disk)."""
+    src = f"clusterAllReplicas({eng.cluster}, system.parts)" if eng.cluster else "system.parts"
+    used = scalar(f"SELECT sum(bytes_on_disk) FROM {src} WHERE database = currentDatabase()")[0] or 0
+    try:
+        free = scalar("SELECT min(100 * free_space / total_space) FROM system.disks WHERE total_space > 0")[0]
+    except Exception:
+        free = 100.0
+    return int(used) / 1e9, float(free if free is not None else 100.0)
 
 
 def post(query: str, body: bytes = b""):
@@ -128,6 +144,9 @@ def probes():
 print(f"target {args.rate:,} events/s for {args.seconds}s  |  mode {args.mode}, batch {args.batch:,}, writers {args.writers}  |  "
       f"{'real server ' + URL if URL else 'embedded engine (one statement at a time)'}{' (cluster ' + eng.cluster + ')' if eng.cluster else ''}")
 rows0, parts0, disk0 = table_state()
+gb0 = disk_guard()[0]
+halt = threading.Event()
+halt_reason = []
 idle = [probes() for _ in range(4)][1:] if not args.no_probe else []
 
 pool = []
@@ -150,7 +169,7 @@ stop = threading.Event()
 
 def writer(w: int):
     k = w
-    while k < total_batches:
+    while k < total_batches and not halt.is_set():
         due = start + k / per_sec
         now = time.time()
         if due > now:
@@ -180,6 +199,13 @@ def monitor():
         t = time.time()
         try:
             samples.append((t, *table_state()[:2]))
+            gb, free = disk_guard()
+            if args.max_gb and gb - gb0 >= args.max_gb:
+                halt_reason.append(f"disk cap reached: this run added {gb - gb0:.1f} GB (--max-gb {args.max_gb:g})")
+                halt.set()
+            elif URL and free < args.min_free_pct:
+                halt_reason.append(f"data disk is down to {free:.0f}% free (--min-free-pct {args.min_free_pct:g})")
+                halt.set()
             if not args.no_probe:
                 busy.append(probes())
         except Exception as e:
@@ -199,6 +225,8 @@ time.sleep(1)
 rows1, parts1, disk1 = table_state()
 
 landed = rows1 - rows0
+if halt_reason:
+    print(f"\nSTOPPED EARLY - {halt_reason[0]}")
 print(f"\nsent   {sent[0]:>14,} events in {elapsed:.1f}s  ->  {sent[0] / elapsed:>10,.0f} events/s achieved ({100 * sent[0] / elapsed / args.rate:.0f}% of target)")
 print(f"stored {landed:>14,} rows  ({'all accounted for' if landed == sent[0] else 'MISMATCH: ' + format(landed - sent[0], '+,')})")
 if lat:
@@ -224,5 +252,7 @@ if busy:
         print(f"{bad} of {len(busy)} probe rounds had a failed query, e.g. {next(x['error'] for x in busy if 'error' in x)}")
 for e in errors[:3]:
     print("ERROR:", e)
+print(f"disk now: log tables hold {disk_guard()[0]:.1f} GB, data disk {disk_guard()[1]:.0f}% free. "
+      "To delete everything this server stored: python cluster/make_cluster.py <dir> destroy")
 ok = sent[0] / elapsed >= 0.95 * args.rate and not errors
 print(f"\n{'PASS' if ok else 'NOT REACHED'}: target {args.rate:,}/s, achieved {sent[0] / elapsed:,.0f}/s")

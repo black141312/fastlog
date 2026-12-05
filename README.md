@@ -226,6 +226,17 @@ python bench_ingest.py --rate 1000000 --seconds 60 --writers 8 --mode client
 python bench_ingest.py --breakdown
 ```
 
+Keeping the disk under control:
+
+- `--max-gb 100` stops the run as soon as it has added 100 GB; `--min-free-pct` (default 15) stops it
+  when the data disk is nearly full, whatever the cap.
+- `python cluster/make_cluster.py ./ch destroy` stops the server and deletes everything under `./ch`,
+  printing how much it freed. It refuses to delete a directory it did not create.
+- On Windows, run all of this inside WSL (ClickHouse has no native Windows build) and keep `./ch` on
+  the Linux side, not under `/mnt/c`. WSL stores its files in one virtual disk on C: that grows but
+  does not shrink by itself, so after `destroy`, shut WSL down (`wsl --shutdown`) and compact that
+  disk to hand the space back to Windows.
+
 ## Ask in plain English
 
 Nobody has to learn SPL or SQL to get started: type a question in the "Ask" box (or call the
