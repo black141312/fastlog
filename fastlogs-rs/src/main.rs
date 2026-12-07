@@ -1,0 +1,325 @@
+//! fastlogs server in Rust (stage 1 of the port from server.py).
+//!
+//!     FASTLOGS_CLICKHOUSE_URL=http://127.0.0.1:8121 cargo run --release      # http://127.0.0.1:8765
+//!
+//! Ported: /api/query (SQL and SPL), /api/search, /api/fields, /api/timeseries, /api/search_logs,
+//! /api/context, /api/ingest, /api/stats, /api/schema, bearer-token access control.
+//! New: /api/ai/{ingest,trace,usage,search}; /api/{patterns,find_errors,diagnose} (MCP tools in Python).
+//! /api/views, /api/alerts, /api/audit (same SQLite file as the Python server) and the alert loop.
+//! /api/ask (plain English -> query, nl.rs) and the MCP server at /mcp (mcp.rs).
+mod ai;
+mod engine;
+mod mcp;
+mod meta;
+mod nl;
+mod spl;
+mod tools;
+
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use engine::{Engine, QueryError};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Instant;
+
+struct App {
+    eng: Engine,
+    meta: meta::Meta,
+    tokens: Vec<(String, String)>, // (name, secret)
+    web: String,
+    base: String,          // public URL of this server, for chart links in MCP results
+    http: reqwest::Client, // for the Claude API
+}
+type St = State<Arc<App>>;
+type R = Result<Json<Value>, QueryError>;
+
+/// Who is calling: the name of the matching access token, or "anonymous" when tokens are off.
+#[derive(Clone)]
+struct Who(String);
+
+/// Run a request, then record who did what, how long it took and how many rows came back.
+async fn audited(a: &App, who: &Who, action: &str, detail: &[&Value], run: impl Future<Output = Result<Value, QueryError>>) -> R {
+    audit_run(a, who, "ui", action, &meta::py_list(detail), run).await.map(Json)
+}
+
+/// The same for either channel: "ui" (the HTTP API) or "mcp" (a tool call).
+async fn audit_run(a: &App, who: &Who, channel: &str, action: &str, detail: &str, run: impl Future<Output = Result<Value, QueryError>>) -> Result<Value, QueryError> {
+    let t0 = Instant::now();
+    let out = run.await;
+    let rows = out.as_ref().ok().and_then(|v| v.get("row_count").and_then(Value::as_i64).or_else(|| v.get("rows").and_then(Value::as_array).map(|r| r.len() as i64)));
+    let ok = matches!(&out, Ok(v) if v.get("error").is_none());
+    let ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    if let Err(e) = a.meta.audit(&who.0, channel, action, detail, rows, ms, ok) {
+        eprintln!("audit failed: {}", e.0); // never let bookkeeping break a request
+    }
+    out
+}
+
+impl IntoResponse for QueryError {
+    fn into_response(self) -> Response {
+        (StatusCode::BAD_REQUEST, Json(json!({"error": self.0}))).into_response()
+    }
+}
+
+fn s<'a>(b: &'a Value, k: &str) -> &'a str {
+    b[k].as_str().unwrap_or("")
+}
+fn i(b: &Value, k: &str, default: i64) -> i64 {
+    b[k].as_i64().unwrap_or(default)
+}
+/// A time argument from the request body, or its default (e.g. "now-1h").
+fn t(b: &Value, k: &str, default: &str) -> Value {
+    match &b[k] {
+        Value::Null => json!(default),
+        Value::String(x) if x.is_empty() => json!(default),
+        v => v.clone(),
+    }
+}
+
+async fn api_query(State(a): St, Extension(who): Extension<Who>, Json(b): Json<Value>) -> R {
+    let (from, to, limit) = (t(&b, "from", "now-1h"), t(&b, "to", "now"), i(&b, "limit", 5000));
+    audited(&a, &who, "query", &[&b["sql"], &from, &to, &json!(limit)], a.eng.query(s(&b, "sql"), &from, &to, limit, 5.0, false)).await
+}
+
+async fn api_ask(State(a): St, Extension(who): Extension<Who>, Json(b): Json<Value>) -> R {
+    audited(&a, &who, "ask", &[&b["question"]], nl::ask(&a.eng, &a.http, s(&b, "question"))).await
+}
+
+async fn api_views(State(a): St) -> R {
+    Ok(Json(json!(a.meta.list_views()?)))
+}
+
+async fn api_view_save(State(a): St, Json(b): Json<Value>) -> R {
+    let chart = if b["chart"].is_null() { "auto" } else { s(&b, "chart") };
+    Ok(Json(a.meta.save_view(&a.eng, s(&b, "name"), s(&b, "sql"), chart, &t(&b, "from", "now-1h"), &t(&b, "to", "now")).await?))
+}
+
+async fn api_view_delete(State(a): St, Path(name): Path<String>) -> R {
+    Ok(Json(json!({"deleted": a.meta.delete_view(&name)?})))
+}
+
+async fn api_alerts(State(a): St) -> R {
+    Ok(Json(json!({"alerts": a.meta.list_alerts()?, "events": a.meta.events(50)?})))
+}
+
+async fn api_alert_create(State(a): St, Extension(who): Extension<Who>, Json(b): Json<Value>) -> R {
+    let op = if b["op"].is_null() { ">" } else { s(&b, "op") };
+    let (threshold, from, interval) = (b["threshold"].as_f64().unwrap_or(0.0), t(&b, "from", "now-5m"), i(&b, "interval_s", 60));
+    let detail = [&b["name"], &b["query"], &json!(op), &json!(threshold), &from, &json!(interval), &json!(s(&b, "webhook"))];
+    audited(&a, &who, "create_alert", &detail, a.meta.create_alert(&a.eng, s(&b, "name"), s(&b, "query"), op, threshold, &from, interval, s(&b, "webhook"))).await
+}
+
+async fn api_alert_delete(State(a): St, Extension(who): Extension<Who>, Path(name): Path<String>) -> R {
+    audited(&a, &who, "delete_alert", &[&json!(name)], async { Ok(json!({"deleted": a.meta.delete_alert(&name)?})) }).await
+}
+
+async fn api_alert_check(State(a): St, Path(name): Path<String>) -> R {
+    Ok(Json(a.meta.check(&a.eng, &name).await?))
+}
+
+async fn api_audit(State(a): St, Query(p): Query<HashMap<String, String>>) -> R {
+    let limit = p.get("limit").and_then(|l| l.parse().ok()).unwrap_or(200);
+    Ok(Json(json!({"entries": a.meta.audit_log(limit)?, "auth": !a.tokens.is_empty()})))
+}
+
+async fn api_timeseries(State(a): St, Json(b): Json<Value>) -> R {
+    let (from, to) = (t(&b, "from", "now-1h"), t(&b, "to", "now"));
+    let metric = if s(&b, "metric").is_empty() { "count" } else { s(&b, "metric") };
+    let sql = engine::timeseries_sql(metric, s(&b, "group_by"), s(&b, "service"), s(&b, "level"), &from, &to)?;
+    Ok(Json(a.eng.query(&sql, &from, &to, 5000, 5.0, true).await?))
+}
+
+async fn api_search_logs(State(a): St, Json(b): Json<Value>) -> R {
+    let sql = engine::search_sql(s(&b, "text"), s(&b, "service"), s(&b, "level"), i(&b, "limit", 50));
+    Ok(Json(a.eng.query(&sql, &t(&b, "from", "now-15m"), &t(&b, "to", "now"), 5000, 5.0, true).await?))
+}
+
+async fn api_context(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(a.eng.context(&b["at"], s(&b, "host"), s(&b, "service"), s(&b, "trace_id"), i(&b, "before_s", 30), i(&b, "after_s", 30), i(&b, "limit", 200)).await?))
+}
+
+async fn api_search(State(a): St, Extension(who): Extension<Who>, Json(b): Json<Value>) -> R {
+    let parts: Vec<&str> = b["parts"].as_array().filter(|p| !p.is_empty()).map(|p| p.iter().filter_map(|x| x.as_str()).collect()).unwrap_or(vec!["lines", "histogram", "facets"]);
+    let (from, to, limit) = (t(&b, "from", "now-1h"), t(&b, "to", "now"), i(&b, "limit", 100));
+    let paging = b["before"].as_object().is_some_and(|c| !c.is_empty());
+    let run = a.eng.search(s(&b, "q"), &from, &to, limit, &b["before"], &parts, 1000);
+    if parts.contains(&"lines") && !paging {
+        // one audit entry per search, not one per page or per panel
+        return audited(&a, &who, "search", &[&b["q"], &from, &to, &json!(limit)], run).await;
+    }
+    Ok(Json(run.await?))
+}
+
+async fn api_fields(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(a.eng.fields(s(&b, "q"), &t(&b, "from", "now-1h"), &t(&b, "to", "now"), 2000).await?))
+}
+
+// The next three are MCP tools in server.py; here they are plain HTTP until MCP is ported.
+async fn api_patterns(State(a): St, Json(b): Json<Value>) -> R {
+    let by_service = b["by_service"].as_bool().unwrap_or(true);
+    tools::terms("", s(&b, "search"))?; // plain search terms only, as the log_patterns tool
+    Ok(Json(json!({"patterns": a.eng.patterns(s(&b, "search"), &t(&b, "from", "now-1h"), &t(&b, "to", "now"), by_service, i(&b, "limit", 15)).await?})))
+}
+
+async fn api_find_errors(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(a.eng.find_errors(&t(&b, "from", "now-1h"), &t(&b, "to", "now"), s(&b, "service"), s(&b, "search"), i(&b, "limit", 15)).await?))
+}
+
+async fn api_diagnose(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(a.eng.diagnose(&t(&b, "from", "now-1h"), &t(&b, "to", "now"), s(&b, "service")).await?))
+}
+
+async fn api_ingest(State(a): St, Extension(who): Extension<Who>, Json(b): Json<Value>) -> R {
+    let events = if b.is_object() { &b["events"] } else { &b };
+    audited(&a, &who, "ingest", &[&json!(events.as_array().map_or(0, |e| e.len()))], a.eng.ingest(events)).await
+}
+
+async fn api_stats(State(a): St) -> R {
+    Ok(Json(a.eng.stats().await?))
+}
+
+async fn api_schema() -> Json<Value> {
+    Json(json!({"schema": engine::SCHEMA_DOC}))
+}
+
+async fn ai_ingest(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(ai::ingest(&a.eng, if b.is_object() { &b["spans"] } else { &b }).await?))
+}
+
+async fn ai_trace(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(ai::trace(&a.eng, s(&b, "trace_id"), &b["at"]).await?))
+}
+
+async fn ai_usage(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(ai::usage(&a.eng, &b, &t(&b, "from", "now-1h"), &t(&b, "to", "now")).await?))
+}
+
+async fn ai_search(State(a): St, Json(b): Json<Value>) -> R {
+    Ok(Json(ai::search(&a.eng, &b, &t(&b, "from", "now-1h"), &t(&b, "to", "now")).await?))
+}
+
+async fn index(State(a): St) -> Response {
+    match tokio::fs::read_to_string(&a.web).await {
+        Ok(page) => ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "web UI not found; set FASTLOGS_WEB to web/index.html").into_response(),
+    }
+}
+
+/// Compare without leaking where the first difference is.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// With FASTLOGS_TOKENS set, every /api and /mcp request needs `Authorization: Bearer <secret>`.
+async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
+    let mut who = "anonymous".to_string();
+    if !a.tokens.is_empty() && (req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/mcp")) {
+        let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let given = given.strip_prefix("Bearer ").unwrap_or(given).trim();
+        // every token is checked, so timing does not reveal which name matched
+        let found = a.tokens.iter().fold(None, |hit: Option<&String>, (name, secret)| if same(secret, given) { hit.or(Some(name)) } else { hit });
+        let Some(name) = found else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                Json(json!({"error": "missing or wrong access token (send Authorization: Bearer <token>)"})),
+            ).into_response();
+        };
+        who = name.clone();
+    }
+    req.extensions_mut().insert(Who(who)); // the audit log records this name
+    next.run(req).await
+}
+
+fn env(k: &str, default: &str) -> String {
+    std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+}
+
+#[tokio::main]
+async fn main() {
+    let url = env("FASTLOGS_CLICKHOUSE_URL", "");
+    if url.is_empty() {
+        eprintln!("set FASTLOGS_CLICKHOUSE_URL, e.g. http://127.0.0.1:8121 (the Rust server needs a real ClickHouse server)");
+        std::process::exit(2);
+    }
+    let eng = match Engine::new(&url, &ai::SCHEMA).await {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("cannot set up ClickHouse at {url}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut tokens: Vec<(String, String)> = env("FASTLOGS_TOKENS", "").split(',').filter_map(|p| p.split_once(':')).map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    if let Ok(tok) = std::env::var("FASTLOGS_TOKEN") {
+        if !tok.is_empty() {
+            tokens.push(("user".into(), tok));
+        }
+    }
+    let meta = meta::Meta::open(&env("FASTLOGS_DATA", "data")).unwrap_or_else(|e| {
+        eprintln!("cannot open the views/alerts/audit store: {e}");
+        std::process::exit(1);
+    });
+    let addr = format!("{}:{}", env("FASTLOGS_HOST", "127.0.0.1"), env("FASTLOGS_PORT", "8765"));
+    let base = env("FASTLOGS_URL", &format!("http://{addr}"));
+    let app = Arc::new(App { eng, meta, tokens, web: env("FASTLOGS_WEB", "web/index.html"), base: base.clone(), http: reqwest::Client::new() });
+    // Alerts are evaluated once a second. Set FASTLOGS_ALERTS=0 on all but one server sharing a data
+    // directory (a second Rust instance, or the Python server), or each would fire every alert.
+    if env("FASTLOGS_ALERTS", "1") != "0" {
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                match app.meta.due() {
+                    Ok(due) => {
+                        for name in due {
+                            if let Err(e) = app.meta.check(&app.eng, &name).await {
+                                eprintln!("alert loop: {}", e.0);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("alert loop: {}", e.0),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+    let router = Router::new()
+        .route("/api/views", get(api_views).post(api_view_save))
+        .route("/api/views/{name}", axum::routing::delete(api_view_delete))
+        .route("/api/alerts", get(api_alerts).post(api_alert_create))
+        .route("/api/alerts/{name}", post(api_alert_check).delete(api_alert_delete))
+        .route("/api/audit", get(api_audit))
+        .route("/", get(index))
+        .route("/mcp", post(mcp::handle))
+        .route("/api/ask", post(api_ask))
+        .route("/api/query", post(api_query))
+        .route("/api/timeseries", post(api_timeseries))
+        .route("/api/search_logs", post(api_search_logs))
+        .route("/api/context", post(api_context))
+        .route("/api/search", post(api_search))
+        .route("/api/fields", post(api_fields))
+        .route("/api/patterns", post(api_patterns))
+        .route("/api/find_errors", post(api_find_errors))
+        .route("/api/diagnose", post(api_diagnose))
+        .route("/api/ingest", post(api_ingest))
+        .route("/api/stats", get(api_stats))
+        .route("/api/schema", get(api_schema))
+        .route("/api/ai/ingest", post(ai_ingest))
+        .route("/api/ai/trace", post(ai_trace))
+        .route("/api/ai/usage", post(ai_usage))
+        .route("/api/ai/search", post(ai_search))
+        .layer(DefaultBodyLimit::max(64 << 20))
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .with_state(app);
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
+        eprintln!("cannot listen on {addr}: {e}");
+        std::process::exit(1);
+    });
+    println!("fastlogs (rust) UI  {base}/\nfastlogs (rust) MCP {base}/mcp");
+    axum::serve(listener, router).await.unwrap();
+}
