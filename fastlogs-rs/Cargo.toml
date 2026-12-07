@@ -1,0 +1,13 @@
+[package]
+name = "fastlogs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }   # TLS only for https alert webhooks; ClickHouse is plain HTTP
+rusqlite = { version = "0.32", features = ["bundled"] }   # views, alerts, audit: the same SQLite file the Python server uses
+serde_json = { version = "1", features = ["float_roundtrip"] }   # without it, floats from ClickHouse can change in the last digit
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

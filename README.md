@@ -649,6 +649,87 @@ claude mcp add --transport http fastlogs http://127.0.0.1:8765/mcp
 Every result carries `stats` (ms, rows scanned) and a `chart_url` that opens the same query as a
 graph in the UI. Results are trimmed (`max_rows`) to keep the model's context small.
 
+## Rust port and AI observability (`fastlogs-rs/`)
+
+The Python server layer has been ported to Rust in five stages: a second server that can run next to
+the Python one against the same ClickHouse tables (it needs a real server, not the embedded engine).
+Stage 1 was the server and engine core; stage 2 the SPL compiler (`src/spl.rs`, a port of `spl.py`);
+stage 3 the Search tab backend and the debugging helpers (`src/tools.rs`); stage 4 saved views,
+alerts and the audit log (`src/meta.rs`); stage 5 the plain-English translator (`src/nl.rs`, a port
+of `nl.py`) and the MCP server (`src/mcp.rs`):
+
+```bash
+cd fastlogs-rs && cargo build --release && cd ..
+FASTLOGS_CLICKHOUSE_URL=http://127.0.0.1:8121 ./fastlogs-rs/target/release/fastlogs    # UI http://127.0.0.1:8765  MCP http://127.0.0.1:8765/mcp
+python fastlogs-rs/check.py     # 835 checks: same answers as the Python engine, plus the AI trace API (how to start it: top of the file)
+```
+
+`check.py` sends every SPL query from `test_spl.py` plus 68 more (valid and invalid) to both servers
+over three time ranges and requires the generated SQL to match character for character, the same
+columns and row count, and the same error text for rejected queries. Search, fields, patterns,
+find_errors and diagnose must return the same JSON as `engine.py`, apart from timings and
+`rows_scanned` (ClickHouse reads fewer rows the second time a filter is used, whoever asks).
+
+Saved views, alerts, alert history and the audit log live in the same SQLite file the Python server
+uses (`data/views.sqlite`; `FASTLOGS_DATA` picks another directory), so either server reads what the
+other wrote; `check.py` creates them on one side and reads them on the other, and runs one live alert
+that fires and resolves with a webhook. Alerts are evaluated once a second. If several servers share
+a data directory, set `FASTLOGS_ALERTS=0` on all but one, or each will fire the same alert. The Rust
+server does not create the default saved views in an empty directory; the Python one does.
+
+**Ask.** `/api/ask` turns a question into SPL, a time range and a chart type. Without Claude
+credentials it uses the same keyword rules as `nl.py`; `check.py` asks 70 questions (the 24 of
+`test_nl.py` with their expected queries, and 46 more) and requires the same answer from both. With
+`ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) set it asks Claude first (`FASTLOGS_NL_MODEL`, default
+`claude-opus-5-5`; raw HTTP, since there is no official Rust SDK) and falls back to the rules, saying
+why, if Claude declines, errors, or twice returns a query that does not compile. That path is checked
+only against a stand-in API (request shape, retry, seven failure cases), never against the real one.
+Unlike the Python SDK it does not read `ant auth login` profiles or workload identity, and does not
+retry an overloaded API before falling back.
+
+**MCP.** `POST /mcp` (streamable HTTP, stateless, JSON answers) serves the 16 tools of `server.py` with
+the same arguments, defaults and descriptions, plus `ai_usage`, `ai_search` and `ai_trace`. `check.py`
+sends the same 28 tool calls to both servers and compares the answers, checks that both write the same
+audit entry, and connects once with the MCP Python SDK's client. Differences from the Python server:
+results come as compact JSON text plus `structuredContent`; argument errors are worded differently
+and types are checked strictly (a number must be sent as a number); `search_logs` no longer claims to be case-sensitive.
+The JSON-RPC layer is written by hand (initialize, ping, tools/list, tools/call): no SSE stream,
+sessions, resources or prompts.
+
+```bash
+claude mcp add --transport http fastlogs http://127.0.0.1:8765/mcp     # add --header "Authorization: Bearer <token>" if tokens are on
+```
+
+| | Rust server |
+|---|---|
+| Logs | `/api/query` (SQL and SPL, same guard and macros, same rollup routing), `/api/search`, `/api/fields`, `/api/timeseries`, `/api/search_logs`, `/api/context`, `/api/ingest`, `/api/stats`, `/api/schema`, `/api/ask`, access tokens |
+| Views, alerts, audit | `/api/views`, `/api/alerts` (create, check now, delete, history, webhook), `/api/audit` with the token name of the caller |
+| Debugging | `/api/patterns`, `/api/find_errors`, `/api/diagnose`, and the same as MCP tools |
+| AI traces | `/api/ai/ingest`, `/api/ai/trace`, `/api/ai/usage`, `/api/ai/search`, and MCP tools `ai_usage`, `ai_search`, `ai_trace` (prompts and responses cut to 4,000 characters there) |
+
+Still Python only: the embedded engine (no ClickHouse server), live demo ingest and warm-up at start,
+the seeding, cluster and benchmark scripts, and upgrading tables created before `attrs`/`pattern` existed.
+
+**AI observability.** One row per step of an AI run in `ai_spans`: an LLM call, a tool call, an agent
+step or a retrieval, linked by `trace_id` / `span_id` / `parent_span_id`, with model, tokens, cost,
+latency, status, the prompt and the response (both full-text indexed) and free-form `attrs`.
+`ai_calls_1m` is a per-minute rollup by service, model and kind, kept up to date on insert.
+
+```bash
+curl -X POST localhost:8765/api/ai/ingest -H 'content-type: application/json' -d '[
+  {"trace_id":"run-1","span_id":"a","kind":"agent","name":"support-agent","service":"helpdesk","duration_ms":4000},
+  {"trace_id":"run-1","span_id":"l1","parent_span_id":"a","kind":"llm","model":"claude-sonnet-5-5","input_tokens":1200,
+   "output_tokens":300,"cost_usd":0.0081,"duration_ms":900,"input":[{"role":"user","content":"where is my order?"}],"output":"..."}]'
+curl -X POST localhost:8765/api/ai/trace  -H 'content-type: application/json' -d '{"trace_id":"run-1"}'      # spans in order, tree depth, totals
+curl -X POST localhost:8765/api/ai/usage  -H 'content-type: application/json' -d '{"group_by":"model","from":"now-24h"}'
+curl -X POST localhost:8765/api/ai/search -H 'content-type: application/json' -d '{"q":"order","kind":"llm"}'
+```
+
+Limits of this stage: the caller sends `cost_usd` (there is no price table); spans arrive as this
+JSON, not OpenTelemetry; prompts and responses are cut at 1 M characters; no UI tab for traces yet;
+ingest performance of `ai_spans` (two text indexes on long strings) is not measured; the Rust and
+Python servers have not been compared for speed.
+
 ## Files
 
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)
