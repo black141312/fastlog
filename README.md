@@ -727,8 +727,37 @@ curl -X POST localhost:8765/api/ai/search -H 'content-type: application/json' -d
 
 Limits of this stage: the caller sends `cost_usd` (there is no price table); spans arrive as this
 JSON, not OpenTelemetry; prompts and responses are cut at 1 M characters; no UI tab for traces yet;
-ingest performance of `ai_spans` (two text indexes on long strings) is not measured; the Rust and
-Python servers have not been compared for speed.
+ingest performance of `ai_spans` (two text indexes on long strings) is not measured.
+
+### Speed: Rust server against Python server
+
+`python fastlogs-rs/speed.py` starts both servers on the same ClickHouse and sends each the same
+requests, one server at a time. Requests per second, one run of 4 s per cell, on a 32-core machine
+(WSL2) with 2 M seeded rows and a 6-hour query range; the load client ran on the same machine:
+
+| Request | Python, 1 conn. | Rust, 1 conn. | Python, 32 conn. | Rust, 32 conn. |
+|---|---:|---:|---:|---:|
+| Web page | 933 | 3,795 | 921 | 23,495 |
+| Schema text (no database) | 3,716 | 6,073 | 6,495 | 94,588 |
+| Saved views (SQLite) | 2,216 | 4,249 | 1,982 | 19,371 |
+| Ask (rules) | 1,407 | 3,176 | 1,243 | 8,387 |
+| SQL: count by service | 188 | 210 | 580 | 1,759 |
+| SQL: 1,000 rows back | 102 | 110 | 287 | 785 |
+| SPL: errors by service | 176 | 192 | 600 | 2,368 |
+| Search `timeout` | 62 | 65 | 244 | 553 |
+| MCP tool call (`timeseries`) | 195 | 241 | 386 | 2,092 |
+
+One request at a time, a database query costs about the same on both (ClickHouse does the work:
+median 5.16 ms on Python, 4.67 ms on Rust for the count query). With 32 connections the Rust server
+answered 2.3 to 5.4 times as many database queries, and used a half to a fifth of the server CPU per
+request (0.50 ms against 2.43 ms for the count query). Rust was ready 37 ms after start with 11 MB
+of memory, Python after 799 ms with 310 MB; after the run they held 116 MB and 462 MB. No request
+failed on either.
+
+Limits: one short run per cell, so the one-connection database rows are within what a rerun could
+move; Python ran as `python server.py` does today (one uvicorn process, no `uvloop` or `httptools`),
+and more worker processes would narrow the gap under load, which was not tried; on larger data
+ClickHouse time grows and the two move closer; ingest, alerts and Ask through Claude were not measured.
 
 ## Files
 
