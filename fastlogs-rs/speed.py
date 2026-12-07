@@ -45,13 +45,22 @@ def worker(port, method, path, body, secs, out):
     out.put((lat, bad))
 
 
-def cpu(pid):  # user + system CPU seconds of the server process, all threads
-    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-    return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+def procs(sid):  # /proc/<pid>/stat fields (after the name) of every process the server started: it runs in its own session
+    for d in os.listdir("/proc"):
+        try:
+            f = open(f"/proc/{d}/stat").read().rsplit(")", 1)[1].split() if d.isdigit() else None
+        except OSError:
+            continue
+        if f and int(f[3]) == sid:
+            yield f
 
 
-def rss(pid):
-    return next(int(l.split()[1]) / 1024 for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS"))
+def cpu(sid):  # user + system CPU seconds, all processes and threads of the server
+    return sum(int(f[11]) + int(f[12]) for f in procs(sid)) / os.sysconf("SC_CLK_TCK")
+
+
+def rss(sid):  # MB, summed over the server's processes
+    return sum(int(f[21]) for f in procs(sid)) * os.sysconf("SC_PAGE_SIZE") / 2**20
 
 
 def load(pid, port, req, conc):
@@ -71,22 +80,31 @@ def start(name, port, cmd):
     env = {**os.environ, "FASTLOGS_PORT": str(port), "FASTLOGS_LIVE": "0", "FASTLOGS_DATA": f"/tmp/fastlogs-bench/{name}"}
     os.makedirs(env["FASTLOGS_DATA"], exist_ok=True)
     t0 = time.perf_counter()
-    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True)
     while True:
         try:
             if once(port, "GET", "/api/schema", None)[0] == 200:
                 break
         except OSError:
             time.sleep(0.005)
+        if time.perf_counter() - t0 > 60:
+            sys.exit(f"{name} did not answer within 60 s: {' '.join(cmd)}")
     return p, (time.perf_counter() - t0) * 1000
 
 
 if __name__ == "__main__":
+    # PY_WORKERS=4,16 adds Python servers with that many uvicorn worker processes. Those run `uvicorn server:app`,
+    # so without the alert loop and warm-up that `python server.py` starts; all workers share one FASTLOGS_DATA.
+    SERVERS = [("python", [sys.executable, "server.py"])]
+    SERVERS += [(f"py x{n}", [sys.executable, "-m", "uvicorn", "server:app", "--port", "{port}", "--workers", n, "--log-level", "warning"])
+                for n in os.environ.get("PY_WORKERS", "").split(",") if n]
+    SERVERS += [("rust", ["./fastlogs-rs/target/release/fastlogs"])]
     S = {}
-    for name, port, cmd in (("python", 8781, [sys.executable, "server.py"]), ("rust", 8782, ["./fastlogs-rs/target/release/fastlogs"])):
-        p, ms = start(name, port, cmd)
+    for port, (name, cmd) in enumerate(SERVERS, 8781):
+        p, ms = start(name, port, [c.replace("{port}", str(port)) for c in cmd])
+        time.sleep(5 if "x" in name else 0)   # the first worker answered; give the others time to come up
         S[name] = (p.pid, port)
-        print(f"{name:7} ready after {ms:6.0f} ms, memory at idle {rss(p.pid):5.0f} MB")
+        print(f"{name:7} ready after {ms:6.0f} ms, memory at idle {rss(p.pid):5.0f} MB in {len(list(procs(p.pid)))} process(es)")
     print(f"\neach line: {SECS:.0f} s of load; time range 6 h; client = N processes with one kept-alive connection each\n")
     print(f"{'case':28} {'conn':>4} {'server':7} {'req/s':>8} {'p50 ms':>8} {'p99 ms':>8} {'CPU ms/req':>10} {'bytes':>7} {'errors':>6}")
     for cname, req in CASES:
@@ -102,4 +120,4 @@ if __name__ == "__main__":
     print()
     for name, (pid, _) in S.items():
         print(f"{name:7} memory after the run {rss(pid):5.0f} MB")
-        os.kill(pid, 15)
+        os.killpg(pid, 15)

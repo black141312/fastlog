@@ -754,10 +754,33 @@ request (0.50 ms against 2.43 ms for the count query). Rust was ready 37 ms afte
 of memory, Python after 799 ms with 310 MB; after the run they held 116 MB and 462 MB. No request
 failed on either.
 
+With more Python worker processes (`PY_WORKERS=4,16 python fastlogs-rs/speed.py`, a second run on
+the same setup; requests per second at 32 connections):
+
+| Request | Python, 1 worker | 4 workers | 16 workers | Rust |
+|---|---:|---:|---:|---:|
+| Web page | 897 | 3,035 | 7,377 | 23,623 |
+| Schema text (no database) | 6,341 | 21,102 | 51,907 | 119,916 |
+| Saved views (SQLite) | 1,910 | 7,713 | 19,862 | 19,784 |
+| Ask (rules) | 1,243 | 1,984 | 2,434 | 8,506 |
+| SQL: count by service | 548 | 1,132 | 1,350 | 1,778 |
+| SQL: 1,000 rows back | 288 | 569 | 643 | 771 |
+| SPL: errors by service | 610 | 1,233 | 1,370 | 2,635 |
+| Search `timeout` | 254 | 510 | 530 | 544 |
+| MCP tool call (`timeseries`) | 389 | 720 | 969 | 2,358 |
+
+Workers close most of the gap on the heavy database queries (16 workers reach 76% to 97% of Rust on
+SQL and search) but not on the lighter requests (29% to 52% on Ask, SPL and MCP). Server CPU per
+request stays about the same at any worker count (2.1 to 2.5 ms for the count query, against 0.47 ms),
+the slowest 1% stays slower (119 ms against 31 ms for the count query with 16 workers), and memory
+at idle is about 1.3 GB with 4 workers and 5.0 GB with 16, summed over the processes, against 11 MB.
+With one connection the worker count changes nothing. The worker servers run as
+`uvicorn server:app --workers N`, which does not start the alert loop, warm-up or live ingest that
+`python server.py` starts.
+
 Limits: one short run per cell, so the one-connection database rows are within what a rerun could
-move; Python ran as `python server.py` does today (one uvicorn process, no `uvloop` or `httptools`),
-and more worker processes would narrow the gap under load, which was not tried; on larger data
-ClickHouse time grows and the two move closer; ingest, alerts and Ask through Claude were not measured.
+move; Python ran without `uvloop` or `httptools`; on larger data ClickHouse time grows and the two
+move closer; ingest, alerts and Ask through Claude were not measured.
 
 ## Files
 
