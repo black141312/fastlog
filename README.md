@@ -803,8 +803,41 @@ Limits: one short run per cell, so the one-connection database rows are within w
 move; on larger data ClickHouse time grows and the two move closer; ingest, alerts and Ask through
 Claude were not measured.
 
+## Shipping logs to fastlog (`shipper/`)
+
+Services send logs through a shipper: a small program on the same machine as the service that
+follows its log files and posts batches to `POST /api/ingest`. `shipper/vector.yaml` is a ready
+config for [Vector](https://vector.dev); it works with the Python and the Rust server.
+
+```bash
+# on the fastlog side: one secret per sender, and TLS from a reverse proxy in front of the server
+FASTLOGS_TOKENS="checkout:<secret>" ./fastlogs-rs/target/release/fastlogs
+
+# on the machine whose logs are collected
+export FASTLOGS_URL=https://logs.example.com FASTLOGS_TOKEN=<secret>
+export FASTLOGS_SERVICE=checkout FASTLOGS_LOG_FILES='/var/log/checkout/*.log'
+vector --dangerously-allow-env-var-interpolation --config shipper/vector.yaml
+```
+
+Plain lines become the message, with the level taken from the first DEBUG/INFO/WARN/ERROR/FATAL
+word. JSON lines keep their own `message` (or `msg`), `level`, `service`, `status`, `duration_ms`,
+`trace_id` and `timestamp` (or `time`, `ts`). Blank lines are dropped. Events wait on the sender's
+disk (up to 1 GB) while the server is unreachable.
+
+`python shipper/check.py` starts the Rust server and Vector 0.63.0 and checks the whole path against
+a real ClickHouse: 1,004 mixed lines arrive with the fields above; 500 lines written while the
+server was stopped and 300 written while Vector was stopped each arrive exactly once; 200,000 lines
+written at once arrived in 3.8 s (about 52,000 events/s, one run, everything on one machine).
+
+Limits: one sender and one file in the test; multi-line messages such as stack traces arrive as one
+event per line; the server rejects a whole batch for one invalid event, which the config avoids for
+the cases it knows (empty message, out-of-range numbers, unreadable timestamps); every token can
+read all logs, so senders are not separated from each other; log rotation, Docker and Kubernetes
+sources and other shippers (Fluent Bit, OpenTelemetry) were not tried.
+
 ## Files
 
+- `shipper/vector.yaml` — Vector config that ships log files to `/api/ingest`; `shipper/check.py` — its end-to-end check
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)
 - `alerts.py` — alerts and the audit log; `test_ops.py` — tokens, audit, ingest and alerts end to end
 - `eval_debug.py` — evaluation set for the debugging tools
