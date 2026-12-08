@@ -778,9 +778,30 @@ With one connection the worker count changes nothing. The worker servers run as
 `uvicorn server:app --workers N`, which does not start the alert loop, warm-up or live ingest that
 `python server.py` starts.
 
+With `uvloop` 0.23.0 and `httptools` 0.9.0 (`pip install uvloop httptools`, then
+`PY_UVLOOP=1 PY_WORKERS=16 python fastlogs-rs/speed.py`, a third run; requests per second at 32
+connections; "plain" is uvicorn's standard event loop and HTTP parser as in the tables above):
+
+| Request | 1 worker, plain | 1 worker, uvloop | 16 workers, plain | 16 workers, uvloop | Rust |
+|---|---:|---:|---:|---:|---:|
+| Web page | 920 | 1,144 | 7,851 | 7,986 | 23,475 |
+| Schema text (no database) | 6,538 | 10,731 | 43,557 | 66,421 | 117,746 |
+| Saved views (SQLite) | 1,870 | 2,459 | 20,208 | 19,147 | 19,627 |
+| Ask (rules) | 1,250 | 1,522 | 2,211 | 2,151 | 8,550 |
+| SQL: count by service | 582 | 674 | 1,309 | 1,321 | 1,898 |
+| SQL: 1,000 rows back | 290 | 336 | 698 | 713 | 833 |
+| SPL: errors by service | 564 | 667 | 1,470 | 1,392 | 2,434 |
+| Search `timeout` | 256 | 292 | 524 | 530 | 571 |
+| MCP tool call (`timeseries`) | 392 | 426 | 1,004 | 930 | 2,455 |
+
+One Python process gains 9% to 24% (64% on the schema request), and its slowest 1% of count
+queries drops from 123 ms to 55 ms. With 16 workers only the schema request gains (52%); the rest
+is within about 8% either way, which a rerun could move. Memory is unchanged. The two packages are
+not in `requirements.txt`; once installed, uvicorn uses them without a code change.
+
 Limits: one short run per cell, so the one-connection database rows are within what a rerun could
-move; Python ran without `uvloop` or `httptools`; on larger data ClickHouse time grows and the two
-move closer; ingest, alerts and Ask through Claude were not measured.
+move; on larger data ClickHouse time grows and the two move closer; ingest, alerts and Ask through
+Claude were not measured.
 
 ## Files
 
