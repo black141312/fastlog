@@ -1,0 +1,80 @@
+# Ship log files to fastlog with Vector (https://vector.dev). Works with the Python and the Rust server.
+#
+#   export FASTLOGS_URL=https://logs.example.com      # where the fastlog server is reachable
+#   export FASTLOGS_TOKEN=...                         # a secret from the server's FASTLOGS_TOKENS
+#   export FASTLOGS_SERVICE=checkout                  # the service name these logs get
+#   export FASTLOGS_LOG_FILES='/var/log/checkout/*.log'
+#   vector --dangerously-allow-env-var-interpolation --config vector.yaml
+#
+# The flag is needed since Vector stopped filling in ${...} from the environment by default (seen with
+# 0.63.0); this file only reads the five variables named here. Without it, write the values into the file.
+#
+# Plain lines become the message; the level is taken from the first DEBUG/INFO/WARN/ERROR/FATAL word.
+# JSON lines keep their own message (or msg), level, service, status, duration_ms, trace_id and
+# timestamp (or time, ts). While the server is unreachable, events wait on disk and are sent later.
+
+data_dir: "${VECTOR_DATA_DIR:-/var/lib/vector}"
+
+sources:
+  files:
+    type: file
+    include: ["${FASTLOGS_LOG_FILES}"]
+
+transforms:
+  to_fastlog:
+    type: remap
+    inputs: [files]
+    source: |
+      line = string!(.message)
+      ev = {
+        "message": line,
+        "ts": to_unix_timestamp(timestamp!(.timestamp), unit: "milliseconds"),
+        "service": "${FASTLOGS_SERVICE:-unknown}",
+        "host": string(.host) ?? "",
+      }
+      j, err = parse_json(line)
+      if err == null && is_object(j) {
+        j = object!(j)
+        if is_string(j.message) { ev.message = j.message } else if is_string(j.msg) { ev.message = j.msg }
+        if is_string(j.level) { ev.level = j.level }
+        if is_string(j.service) { ev.service = j.service }
+        if is_string(j.trace_id) { ev.trace_id = j.trace_id }
+        # the server rejects a whole batch for one bad number, so only numbers it accepts are passed on
+        if is_integer(j.status) && int!(j.status) >= 0 && int!(j.status) <= 65535 { ev.status = j.status }
+        if is_integer(j.duration_ms) && int!(j.duration_ms) >= 0 && int!(j.duration_ms) <= 4294967295 { ev.duration_ms = j.duration_ms }
+        t = if is_string(j.timestamp) { j.timestamp } else if is_string(j.time) { j.time } else { j.ts }
+        if is_string(t) {
+          at, bad = parse_timestamp(t, "%+")
+          if bad == null { ev.ts = to_unix_timestamp(at, unit: "milliseconds") }
+        }
+      } else {
+        m = parse_regex(line, r'\b(?P<level>DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL)\b') ?? {}
+        if is_string(m.level) { ev.level = m.level }
+      }
+      # the server also rejects a batch for one empty message
+      if strip_whitespace(string!(ev.message)) == "" { abort }
+      . = ev
+
+sinks:
+  fastlog:
+    type: http
+    inputs: [to_fastlog]
+    uri: "${FASTLOGS_URL}/api/ingest"
+    method: post
+    auth:
+      strategy: bearer
+      token: "${FASTLOGS_TOKEN}"
+    encoding:
+      codec: json            # one request = one JSON array of events
+    compression: none
+    batch:
+      max_events: 5000       # the server takes at most 10,000 events per request
+      timeout_secs: 2
+    buffer:
+      type: disk             # survives a restart of Vector and an outage of the server
+      max_size: 1073741824   # 1 GB, then reading the files pauses until the server is back
+      when_full: block
+    acknowledgements:
+      enabled: true          # a file position counts as read only once the server took the events
+    healthcheck:
+      enabled: false         # the endpoint only answers POST
