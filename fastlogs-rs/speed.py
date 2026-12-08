@@ -95,9 +95,14 @@ def start(name, port, cmd):
 if __name__ == "__main__":
     # PY_WORKERS=4,16 adds Python servers with that many uvicorn worker processes. Those run `uvicorn server:app`,
     # so without the alert loop and warm-up that `python server.py` starts; all workers share one FASTLOGS_DATA.
-    SERVERS = [("python", [sys.executable, "server.py"])]
-    SERVERS += [(f"py x{n}", [sys.executable, "-m", "uvicorn", "server:app", "--port", "{port}", "--workers", n, "--log-level", "warning"])
-                for n in os.environ.get("PY_WORKERS", "").split(",") if n]
+    UV = [sys.executable, "-m", "uvicorn", "server:app", "--port", "{port}", "--log-level", "warning"]
+    W = [n for n in os.environ.get("PY_WORKERS", "").split(",") if n]
+    SERVERS = [("python", [sys.executable, "server.py"])] + [(f"py x{n}", UV + ["--workers", n]) for n in W]
+    if os.environ.get("PY_UVLOOP"):
+        # PY_UVLOOP=1 (needs `pip install uvloop httptools`) compares uvicorn's plain event loop and HTTP parser ("h11")
+        # with uvloop + httptools ("uv"). Both are named explicitly: once installed, uvicorn uses the fast pair by default.
+        SLOW, FAST = ["--loop", "asyncio", "--http", "h11"], ["--loop", "uvloop", "--http", "httptools"]
+        SERVERS = [(a + b, UV + f + w) for a, f in (("h11", SLOW), ("uv", FAST)) for b, w in [("", [])] + [(f" x{n}", ["--workers", n]) for n in W]]
     SERVERS += [("rust", ["./fastlogs-rs/target/release/fastlogs"])]
     S = {}
     for port, (name, cmd) in enumerate(SERVERS, 8781):
