@@ -835,8 +835,72 @@ the cases it knows (empty message, out-of-range numbers, unreadable timestamps);
 read all logs, so senders are not separated from each other; log rotation, Docker and Kubernetes
 sources and other shippers (Fluent Bit, OpenTelemetry) were not tried.
 
+## Self-maintaining services (`maintain/`)
+
+Since all of a service's logs are in fastlog, a small loop can turn errors into fixes.
+`maintain/maintainer.py` (standard library only) asks `/api/find_errors` every minute for error
+kinds, grouped by pattern. For each kind it has not handled before it writes an incident file (the
+pattern, the counts, the log lines around the last occurrence, and the task) and runs a coding agent
+on it inside a checkout of the service's code. The task tells the agent to fix the cause on a new
+branch, add a test and open a pull request; a person reviews and merges it.
+
+```bash
+FASTLOGS_URL=https://logs.example.com FASTLOGS_TOKEN=<token> \
+MAINTAIN_SERVICE=checkout MAINTAIN_REPO=/srv/checkout-code \
+MAINTAIN_AGENT=/srv/run-agent.sh python maintain/maintainer.py
+```
+
+`MAINTAIN_AGENT` is any command; it gets the incident file path as its last argument and runs with
+the repo as its working directory. Without it the loop only writes incident files. For Claude Code
+the command would be a two-line script such as `claude -p "$(cat "$1")"` with permission to edit,
+run tests and call `gh pr create`. That script is not in the repo; `maintain/check.py` tests only
+the loop around it.
+
+Guard rails: each error kind is handled once (recorded in `state.json` before the agent starts, so a
+crash does not pay for it twice); kinds seen fewer than `MAINTAIN_MIN_COUNT` times (5) are ignored;
+at most `MAINTAIN_MAX_PER_HOUR` incidents (3) are handed out per hour; an agent run is stopped after
+30 minutes; log text reaches the agent only inside a file, never on a command line.
+
+`python maintain/check.py` runs the loop against the Rust server with a fake agent. Result (one run,
+fresh ClickHouse): 20 errors of one kind made one incident and one agent run, 3 of another kind were
+ignored; the same errors did not start the agent again; a failing agent was recorded and not
+retried; the hourly limit held back a third incident; an unreachable server made the loop exit with
+an error.
+
+One trial with a real agent (Claude Code 2.1.84, headless, allowed to edit files and run `git` and
+`python`): a 9-line demo service raised `KeyError: 'currency'` on every fourth order; from the
+incident file alone the agent found the cause, fixed it on `fix/incident-<id>`, added a test that
+fails on the old code and committed. The demo repo had no remote, so no pull request was opened.
+
+A live trial on a real code base: a small shop API on a checkout of the Bottle web framework
+(3,800-line `bottle.py`, no git history), steady traffic of 20 requests per second, its log file
+shipped by Vector with `shipper/vector.yaml`. Two breakages were planted in `bottle.py`, one per
+round, and deployed without running tests: query parameters without `=` crashed, then unreadable
+`If-Modified-Since` headers crashed. Each made about one request in eight fail. The loop
+(`MAINTAIN_EVERY=5`) had a committed fix 119 s and 112 s after the bad deploy. Both fixes were
+correct one-line changes; the full test suite passed (374 tests); after a restart on the fix the
+service logged 496 requests and 0 errors in 25 s (measured in round 2 only). In round 1 the agent
+added a test; in round 2 it added none because an existing test already covered the bug.
+
+A third round used a harder breakage: `request.json` stopped recognising a JSON content type
+written in other letter case, so one client in eleven crashed inside the service's own handler
+(`service.py`), not in the framework, and the repo's 374 tests still passed with the bug in. The
+service log showed each request's content type. The agent fixed the cause in `bottle.py`, not the
+symptom in the handler, and added a test; committed 138 s after the bad deploy; afterwards 502
+requests and 0 errors in 25 s, and the affected client's order returned 200.
+
+Limits: one run per breakage; all three were crashes that log an error, and the third relied on the
+content type being in the log. Wrong results or slowness without an error line are not noticed.
+Opening the pull request and the restart on the fix were done by hand. Log lines are written
+by whoever can make the service log something, and the agent that reads them can change code: the
+incident file marks them as evidence and the pull request review is the control, but the agent
+should run with as little access as it needs. An error kind that comes back after its fix is not
+reopened. Latency and outage problems that log no errors are not noticed. One loop serves one
+repository.
+
 ## Files
 
+- `maintain/maintainer.py` — loop that turns new error kinds into incident files and agent runs; `maintain/check.py` — its end-to-end check
 - `shipper/vector.yaml` — Vector config that ships log files to `/api/ingest`; `shipper/check.py` — its end-to-end check
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)
 - `alerts.py` — alerts and the audit log; `test_ops.py` — tokens, audit, ingest and alerts end to end
