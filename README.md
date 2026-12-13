@@ -842,7 +842,9 @@ Since all of a service's logs are in fastlog, a small loop can turn errors into 
 kinds, grouped by pattern. For each kind it has not handled before it writes an incident file (the
 pattern, the counts, the log lines around the last occurrence, and the task) and runs a coding agent
 on it inside a checkout of the service's code. The task tells the agent to fix the cause on a new
-branch, add a test and open a pull request; a person reviews and merges it.
+branch `fix/incident-<id>`, add a test, commit and stop. With `MAINTAIN_PR=1` the loop then pushes
+that branch to `origin` and opens a pull request with `gh pr create`; a person reviews and merges
+it. The agent itself never pushes, so it needs no access to the remote.
 
 ```bash
 FASTLOGS_URL=https://logs.example.com FASTLOGS_TOKEN=<token> \
@@ -853,8 +855,18 @@ MAINTAIN_AGENT=/srv/run-agent.sh python maintain/maintainer.py
 `MAINTAIN_AGENT` is any command; it gets the incident file path as its last argument and runs with
 the repo as its working directory. Without it the loop only writes incident files. For Claude Code
 the command would be a two-line script such as `claude -p "$(cat "$1")"` with permission to edit,
-run tests and call `gh pr create`. That script is not in the repo; `maintain/check.py` tests only
-the loop around it.
+run tests and run `git`. That script is not in the repo; `maintain/check.py` tests only the loop
+around it. `MAINTAIN_GIT` and `MAINTAIN_GH` name the git and GitHub CLI commands if they are not
+`git` and `gh`.
+
+As a service for several clients: `MAINTAIN_CLIENTS=clients.json` names a file with a list of clients,
+each `{"name", "service", "repo", "webhook", "pr"}`. One process then serves them all, each with its
+own folder of incidents and its own hourly limit. Alerts: when an incident opens and when it has an
+outcome, the loop posts JSON to the client's `webhook` (or `MAINTAIN_WEBHOOK`): a `text` line plus
+`event`, `client`, `incident`, `service`, `pattern`, `count`, `status`, `pr` and `solution`. The
+solution is the end of the agent's answer, which the task asks to close with a summary for the
+operators: the cause and what was changed, or, when the cause is not in the code (a database, a disk,
+another service), what they should do. The full answer is kept as `incident-<id>.result.md`.
 
 Guard rails: each error kind is handled once (recorded in `state.json` before the agent starts, so a
 crash does not pay for it twice); kinds seen fewer than `MAINTAIN_MIN_COUNT` times (5) are ignored;
@@ -865,7 +877,13 @@ at most `MAINTAIN_MAX_PER_HOUR` incidents (3) are handed out per hour; an agent 
 fresh ClickHouse): 20 errors of one kind made one incident and one agent run, 3 of another kind were
 ignored; the same errors did not start the agent again; a failing agent was recorded and not
 retried; the hourly limit held back a third incident; an unreachable server made the loop exit with
-an error.
+an error. Pull request step, against a local git remote and a fake `gh`: the agent's branch arrived
+on the remote, `gh` was asked once for a pull request from it and the URL was recorded; log text in
+the pull request body sits in a code block, where `@names` notify nobody; the checkout was back on
+its starting branch; an agent that made no branch led to no push; a failing `gh` was recorded.
+Clients and alerts, with a local webhook receiver: two clients each got their own incident in their
+own folder and the agent ran in their own repo; the webhook got `opened` then `outcome` for its own
+client only, the second carrying the agent's summary; a dead webhook did not stop the loop.
 
 One trial with a real agent (Claude Code 2.1.84, headless, allowed to edit files and run `git` and
 `python`): a 9-line demo service raised `KeyError: 'currency'` on every fourth order; from the
@@ -891,7 +909,21 @@ requests and 0 errors in 25 s, and the affected client's order returned 200.
 
 Limits: one run per breakage; all three were crashes that log an error, and the third relied on the
 content type being in the log. Wrong results or slowness without an error line are not noticed.
-Opening the pull request and the restart on the fix were done by hand. Log lines are written
+The pull request step was run once for real: with the third breakage in a private GitHub repo, the
+loop pushed the agent's branch and opened a pull request 99 s after the service started. In that
+run the agent named the same cause as before but only made the handler answer 400 instead of
+crashing, so the errors would stop while the affected client stays broken. Same bug, same logs,
+different fix than in round three: the review of the pull request is what catches this. After
+the task text was tightened (fix the fault where it is; do not turn a crash into an error response),
+one more run on the same bug fixed the cause again. One run each, so this shows the fix varies, not
+that the wording cures it. The restart on the fix was done by hand; changes an agent leaves
+uncommitted stay in the checkout.
+
+Not a hosted service yet: every fastlog token can read every client's logs; repos are local
+checkouts, not connected through a GitHub App; agent runs are not sandboxed from each other; infra
+problems get a written recommendation, nothing is restarted or scaled; the webhook body is plain
+JSON, not the PagerDuty or Slack format, and alerts were only sent to a local receiver; the agent
+has not been run on a real infra incident. Log lines are written
 by whoever can make the service log something, and the agent that reads them can change code: the
 incident file marks them as evidence and the pull request review is the control, but the agent
 should run with as little access as it needs. An error kind that comes back after its fix is not
