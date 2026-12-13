@@ -905,6 +905,33 @@ client only, the second carrying the agent's summary; a dead webhook did not sto
 own tokens: a client with no `service` filter got incidents for its own errors only, and a client
 that named another client's service got nothing. 26 checks in all.
 
+**Self-serve sign-up.** Start the Rust server with `FASTLOGS_SIGNUP_CODE=<code>` (and a full-access
+token in `FASTLOGS_TOKENS` for the maintainer). `/signup` is then a page where a client who knows
+the code enters a name and, if they want fixes and alerts, a GitHub repository and a webhook. They
+get a token limited to services named `<name>-...`, shown once, with the three commands to paste: a
+test log line, the Vector shipper, and `claude mcp add` for the MCP server. Clients are kept in the
+server's SQLite file and survive a restart. `MAINTAIN_CLIENTS=server` makes the maintainer serve
+those clients: it reads the list every round (`GET /api/clients`), reads each client's logs with
+its own token narrowed to that client by the `X-Fastlogs-Scope` header, clones the client's repo
+into `MAINTAIN_DIR/<name>/repo` and opens pull requests there. A client without a repo gets alerts
+only; the agent never runs outside a client's own clone.
+
+Two more things become incidents. A kind of 4xx answer (404, 401, ...) seen at least
+`MAINTAIN_4XX_MIN` times (20) in the window, and new or at least tripled against the window before.
+And a service that logged at least 20 lines in 10 minutes and then nothing for 10
+(`MAINTAIN_SILENCE`): an alert only, at most one per service per hour, since there is nothing in
+the logs for an agent to fix from. A webhook at `hooks.slack.com` gets the message as Slack's
+`text`; any other address gets the full JSON.
+
+`python maintain/signup_check.py` covers this with a fake git, gh and agent (one run, fresh
+ClickHouse, 31 checks passed): refused sign-ups (wrong code, bad name, a repo that is not a GitHub
+address or looks like a command option, a webhook that is not https, a taken name) create nothing;
+a new token writes and reads only its own services and still works after a server restart; a
+client token cannot list clients or widen itself with the scope header; the maintainer cloned the
+repo of the client that gave one, ran the agent there and opened a pull request, and only reported
+for the client without a repo; a burst of 404s and a service gone quiet each became an incident;
+no client's incidents held another's errors.
+
 One trial with a real agent (Claude Code 2.1.84, headless, allowed to edit files and run `git` and
 `python`): a 9-line demo service raised `KeyError: 'currency'` on every fourth order; from the
 incident file alone the agent found the cause, fixed it on `fix/incident-<id>`, added a test that
@@ -939,11 +966,17 @@ one more run on the same bug fixed the cause again. One run each, so this shows 
 that the wording cures it. The restart on the fix was done by hand; changes an agent leaves
 uncommitted stay in the checkout.
 
-Not a hosted service yet: repos are local
-checkouts, not connected through a GitHub App; agent runs are not sandboxed from each other; infra
-problems get a written recommendation, nothing is restarted or scaled; the webhook body is plain
-JSON, not the PagerDuty or Slack format, and alerts were only sent to a local receiver; the agent
-has not been run on a real infra incident. Log lines are written
+Not a hosted service yet: repos are cloned and pushed with the git and `gh` login of the machine the
+maintainer runs on, not through a GitHub App the client installs, and nobody checks that a client
+owns the repository it names; sign-up is guarded by one shared code, with no accounts, no email
+check, no way to rotate or revoke a token, and tokens stored unhashed in the server's SQLite file;
+the server itself speaks plain HTTP and needs a TLS proxy in front; the maintainer posts to
+whatever https address a client gave as webhook, internal ones included; agent runs are not
+sandboxed from each other; infra problems get a written recommendation, nothing is restarted or
+scaled; merging and deploying a fix is left to the client; the Slack message was never sent to a
+real Slack workspace, PagerDuty's format is not implemented, and alerts were only sent to a local
+receiver; a service that has always been quiet, or dies before its first 20 lines, raises no
+silence alert; the agent has not been run on a real infra incident. Log lines are written
 by whoever can make the service log something, and the agent that reads them can change code: the
 incident file marks them as evidence and the pull request review is the control, but the agent
 should run with as little access as it needs. An error kind that comes back after its fix is not
@@ -952,7 +985,8 @@ repository.
 
 ## Files
 
-- `maintain/maintainer.py` — loop that turns new error kinds into incident files and agent runs; `maintain/check.py` — its end-to-end check
+- `maintain/maintainer.py` — loop that turns new error kinds into incident files and agent runs; `maintain/check.py` — its end-to-end check; `maintain/signup_check.py` — sign-up to pull request, end to end
+- `web/signup.html` — the sign-up page
 - `shipper/vector.yaml` — Vector config that ships log files to `/api/ingest`; `shipper/check.py` — its end-to-end check
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)
 - `alerts.py` — alerts and the audit log; `test_ops.py` — tokens, audit, ingest and alerts end to end

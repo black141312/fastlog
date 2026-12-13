@@ -37,6 +37,9 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, who TEXT NOT NULL, channel TEXT NOT NULL,
         action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rows INTEGER, ms REAL, ok INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS clients (
+        name TEXT PRIMARY KEY, secret TEXT NOT NULL, prefix TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '',
+        webhook TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
 ";
 
 fn now() -> String {
@@ -308,6 +311,28 @@ impl Meta {
         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
         let rows = select(&self.db.lock().unwrap_or_else(|p| p.into_inner()), "SELECT name FROM alerts WHERE enabled = 1 AND ? - last_checked >= interval_s", &[&now])?;
         Ok(rows.iter().map(|r| pystr(&r["name"])).collect())
+    }
+
+    // ------------------------------------------------------------ signed-up clients
+    // ponytail: the secret is stored as it is, like FASTLOGS_TOKENS in the environment. Store a hash of it
+    // (and compare hashes in the auth layer) before this file lives on a machine other people can read.
+    pub fn add_client(&self, name: &str, secret: &str, prefix: &str, repo: &str, webhook: &str) -> Res<()> {
+        self.with(|db| db.execute("INSERT INTO clients (name, secret, prefix, repo, webhook, created_at) VALUES (?,?,?,?,?,?)", params![name, secret, prefix, repo, webhook, now()]))?;
+        Ok(())
+    }
+
+    /// Without the secrets.
+    pub fn list_clients(&self) -> Res<Vec<Map<String, Value>>> {
+        select(&self.db.lock().unwrap_or_else(|p| p.into_inner()), "SELECT name, prefix, repo, webhook, created_at FROM clients ORDER BY created_at, name", &[])
+    }
+
+    /// (name, secret, prefix) of every signed-up client, for the auth layer at startup.
+    pub fn client_tokens(&self) -> Res<Vec<(String, String, String)>> {
+        self.with(|db| {
+            let mut st = db.prepare("SELECT name, secret, prefix FROM clients")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+            rows
+        })
     }
 
     // ------------------------------------------------------------ audit log

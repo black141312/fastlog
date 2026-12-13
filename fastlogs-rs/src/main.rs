@@ -31,7 +31,8 @@ use std::time::Instant;
 struct App {
     eng: Engine,
     meta: meta::Meta,
-    tokens: Vec<(String, String, String)>, // (name, secret, service prefix it is limited to or "")
+    tokens: std::sync::RwLock<Vec<(String, String, String)>>, // (name, secret, service prefix it is limited to or "")
+    signup_code: String, // FASTLOGS_SIGNUP_CODE; "" = no sign-up
     web: String,
     base: String,          // public URL of this server, for chart links in MCP results
     http: reqwest::Client, // for the Claude API
@@ -125,7 +126,7 @@ async fn api_alert_check(State(a): St, Path(name): Path<String>) -> R {
 
 async fn api_audit(State(a): St, Query(p): Query<HashMap<String, String>>) -> R {
     let limit = p.get("limit").and_then(|l| l.parse().ok()).unwrap_or(200);
-    Ok(Json(json!({"entries": a.meta.audit_log(limit)?, "auth": !a.tokens.is_empty()})))
+    Ok(Json(json!({"entries": a.meta.audit_log(limit)?, "auth": !a.signup_code.is_empty() || !a.tokens.read().unwrap_or_else(|p| p.into_inner()).is_empty()})))
 }
 
 async fn api_timeseries(State(a): St, Json(b): Json<Value>) -> R {
@@ -220,11 +221,14 @@ fn same(a: &str, b: &str) -> bool {
 /// A token written `name:secret:prefix` only reads and writes services whose name starts with the prefix.
 async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
     let (mut who, mut scope) = ("anonymous".to_string(), String::new());
-    if !a.tokens.is_empty() && (req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/mcp")) {
+    let tokens = a.tokens.read().unwrap_or_else(|p| p.into_inner()).clone(); // ponytail: copied per request; share an Arc if the list gets long
+    // With sign-up on, tokens are required even before the first client exists. /api/signup has its own code.
+    let on = !tokens.is_empty() || !a.signup_code.is_empty();
+    if on && req.uri().path() != "/api/signup" && (req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/mcp")) {
         let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
         let given = given.strip_prefix("Bearer ").unwrap_or(given).trim();
         // every token is checked, so timing does not reveal which name matched
-        let found = a.tokens.iter().fold(None, |hit: Option<&(String, String, String)>, t| if same(&t.1, given) { hit.or(Some(t)) } else { hit });
+        let found = tokens.iter().fold(None, |hit: Option<&(String, String, String)>, t| if same(&t.1, given) { hit.or(Some(t)) } else { hit });
         let Some((name, _, prefix)) = found else {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -233,14 +237,89 @@ async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
             ).into_response();
         };
         (who, scope) = (name.clone(), prefix.clone());
-        // Views, alerts, the audit log and table statistics are shared by all clients: not for scoped tokens.
+        // A full-access token may act as one client for a request (the maintainer does, per client).
+        if let Some(h) = req.headers().get("x-fastlogs-scope").filter(|_| scope.is_empty()) {
+            match h.to_str().ok().filter(|p| !p.is_empty() && prefix_ok(p)) {
+                Some(p) => scope = p.to_string(),
+                None => return (StatusCode::BAD_REQUEST, Json(json!({"error": "X-Fastlogs-Scope must be a service prefix of letters, digits, `_`, `.` and `-`"}))).into_response(),
+            }
+        }
+        // Views, alerts, the audit log, table statistics and the client list are shared by all clients: not for scoped tokens.
         let path = req.uri().path();
-        if !scope.is_empty() && ["/api/views", "/api/alerts", "/api/audit", "/api/stats"].iter().any(|p| path.starts_with(p)) {
+        if !scope.is_empty() && ["/api/views", "/api/alerts", "/api/audit", "/api/stats", "/api/clients"].iter().any(|p| path.starts_with(p)) {
             return (StatusCode::FORBIDDEN, Json(json!({"error": "not available to a token limited to one service prefix"}))).into_response();
         }
     }
     req.extensions_mut().insert(Who(who)); // the audit log records this name
     engine::SCOPE.scope(scope, next.run(req)).await
+}
+
+fn prefix_ok(p: &str) -> bool {
+    p.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// 24 random bytes as hex.
+fn new_secret() -> std::io::Result<String> {
+    use std::io::Read;
+    let mut b = [0u8; 24];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?; // ponytail: Linux only, like the rest of the setup
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Self-serve sign-up: {code, name, repo?, webhook?} -> a token limited to services named `<name>-...`.
+/// Only with FASTLOGS_SIGNUP_CODE set, and only for callers who know that code.
+async fn api_signup(State(a): St, Json(b): Json<Value>) -> Response {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9]{2,29}$").unwrap());
+    static REPO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$").unwrap());
+    static HOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[!-~]{4,500}$").unwrap());
+    let bad = |code: StatusCode, m: &str| (code, Json(json!({"error": m}))).into_response();
+    if a.signup_code.is_empty() {
+        return bad(StatusCode::NOT_FOUND, "sign-up is not enabled on this server");
+    }
+    if !same(&a.signup_code, s(&b, "code")) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await; // slows guessing of the code
+        return bad(StatusCode::FORBIDDEN, "wrong sign-up code");
+    }
+    let (name, repo, webhook) = (s(&b, "name"), s(&b, "repo"), s(&b, "webhook"));
+    if !NAME.is_match(name) {
+        return bad(StatusCode::BAD_REQUEST, "name: 3 to 30 lowercase letters and digits, starting with a letter");
+    }
+    if !repo.is_empty() && !REPO.is_match(repo) {
+        return bad(StatusCode::BAD_REQUEST, "repo: a GitHub address like https://github.com/owner/name, or leave it out");
+    }
+    if !webhook.is_empty() && !HOOK.is_match(webhook) {
+        return bad(StatusCode::BAD_REQUEST, "webhook: an https:// address, or leave it out");
+    }
+    let prefix = format!("{name}-");
+    let Ok(secret) = new_secret() else {
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, "could not make a token");
+    };
+    let mut tokens = a.tokens.write().unwrap_or_else(|p| p.into_inner());
+    // no two clients may see each other's services: neither prefix may be the start of the other
+    if tokens.iter().any(|t| t.0 == name || (!t.2.is_empty() && (t.2.starts_with(&prefix) || prefix.starts_with(&t.2)))) {
+        return bad(StatusCode::CONFLICT, "that name is taken");
+    }
+    if let Err(e) = a.meta.add_client(name, &secret, &prefix, repo, webhook) {
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, &e.0);
+    }
+    tokens.push((name.to_string(), secret.clone(), prefix.clone()));
+    let _ = a.meta.audit(name, "ui", "signup", "", None, 0.0, true);
+    // the token is shown this once
+    Json(json!({"name": name, "token": secret, "service_prefix": prefix, "url": a.base, "mcp": format!("{}/mcp", a.base)})).into_response()
+}
+
+/// The signed-up clients, without their tokens. Full-access tokens only (the auth layer refuses scoped ones).
+async fn api_clients(State(a): St) -> R {
+    Ok(Json(json!({"clients": a.meta.list_clients()?})))
+}
+
+async fn signup_page(State(a): St) -> Response {
+    match tokio::fs::read_to_string(std::path::Path::new(&a.web).with_file_name("signup.html")).await {
+        Ok(page) => ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "signup.html not found next to the web UI page").into_response(),
+    }
 }
 
 fn env(k: &str, default: &str) -> String {
@@ -266,7 +345,7 @@ async fn main() {
         let (secret, prefix) = rest.split_once(':').unwrap_or((rest, ""));
         (n.to_string(), secret.to_string(), prefix.to_string())
     }).collect();
-    if let Some(bad) = tokens.iter().find(|t| !t.2.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))) {
+    if let Some(bad) = tokens.iter().find(|t| !prefix_ok(&t.2)) {
         eprintln!("FASTLOGS_TOKENS: the service prefix of token `{}` may only contain letters, digits, `_`, `.` and `-`", bad.0);
         std::process::exit(2);
     }
@@ -279,9 +358,14 @@ async fn main() {
         eprintln!("cannot open the views/alerts/audit store: {e}");
         std::process::exit(1);
     });
+    tokens.extend(meta.client_tokens().unwrap_or_else(|e| {
+        eprintln!("cannot read the signed-up clients: {}", e.0);
+        std::process::exit(1);
+    }));
+    let (tokens, signup_code) = (std::sync::RwLock::new(tokens), env("FASTLOGS_SIGNUP_CODE", ""));
     let addr = format!("{}:{}", env("FASTLOGS_HOST", "127.0.0.1"), env("FASTLOGS_PORT", "8765"));
     let base = env("FASTLOGS_URL", &format!("http://{addr}"));
-    let app = Arc::new(App { eng, meta, tokens, web: env("FASTLOGS_WEB", "web/index.html"), base: base.clone(), http: reqwest::Client::new() });
+    let app = Arc::new(App { eng, meta, tokens, signup_code, web: env("FASTLOGS_WEB", "web/index.html"), base: base.clone(), http: reqwest::Client::new() });
     // Alerts are evaluated once a second. Set FASTLOGS_ALERTS=0 on all but one server sharing a data
     // directory (a second Rust instance, or the Python server), or each would fire every alert.
     if env("FASTLOGS_ALERTS", "1") != "0" {
@@ -309,6 +393,9 @@ async fn main() {
         .route("/api/alerts/{name}", post(api_alert_check).delete(api_alert_delete))
         .route("/api/audit", get(api_audit))
         .route("/", get(index))
+        .route("/signup", get(signup_page))
+        .route("/api/signup", post(api_signup))
+        .route("/api/clients", get(api_clients))
         .route("/mcp", post(mcp::handle))
         .route("/api/ask", post(api_ask))
         .route("/api/query", post(api_query))
