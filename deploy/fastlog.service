@@ -1,0 +1,17 @@
+[Unit]
+Description=fastlog server
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+User=fastlog
+WorkingDirectory=/opt/fastlog
+EnvironmentFile=/etc/fastlog.env
+# the maintainer's settings are in the same file; the server does not need them
+UnsetEnvironment=FASTLOGS_TOKEN MAINTAIN_GH_APP_KEY MAINTAIN_GH_APP_ID
+ExecStart=/opt/fastlog/fastlogs-rs/target/release/fastlogs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

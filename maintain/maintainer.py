@@ -19,7 +19,9 @@ MAINTAIN_EVERY                 seconds between looks (default 60)
 MAINTAIN_AGENT_TIMEOUT         seconds before an agent run is stopped (default 1800)
 MAINTAIN_PR                    1 = after the agent, push its branch fix/incident-<id> to origin and open a pull request
 MAINTAIN_GIT / MAINTAIN_GH     the git and GitHub CLI commands for that (default git, gh)
-MAINTAIN_WEBHOOK               URL that gets a JSON POST when an incident opens and when it has an outcome
+MAINTAIN_WEBHOOK               URL that gets a JSON POST when an incident opens and when it has an outcome. A Slack
+                               incoming-webhook address gets Slack's format; https://events.pagerduty.com/v2/enqueue?routing_key=<key>
+                               opens a PagerDuty alert (Events API v2) with that integration key
 MAINTAIN_CLIENTS               JSON file with a list of clients, each {"name", "service", "repo", "webhook", "pr", "token"}:
                                one process then serves them all, each with its own folder under MAINTAIN_DIR, and
                                MAINTAIN_SERVICE / _REPO / _WEBHOOK / _PR are not used. "token" is the client's own
@@ -27,13 +29,20 @@ MAINTAIN_CLIENTS               JSON file with a list of clients, each {"name", "
                                the server keeps other clients' logs out; without it FASTLOGS_TOKEN is used
                                MAINTAIN_CLIENTS=server: serve the clients that signed up on the fastlog server
                                (GET /api/clients, needs a full-access FASTLOGS_TOKEN), read again every round.
-                               A client's repo is cloned to MAINTAIN_DIR/<name>/repo; without a repo it only gets alerts
+                               A client's repo is cloned to MAINTAIN_DIR/<name>/repo; without a repo it only gets alerts.
+                               Their webhooks are only called at public addresses, and redirects are not followed.
+                               A client that chose "automerge" at sign-up gets `gh pr merge --auto` on each pull request:
+                               GitHub then merges it once the repository's required checks pass
+MAINTAIN_GH_APP_ID / _KEY      a GitHub App's id and the path of its private key (.pem). Signed-up clients' repos are
+                               then cloned, pushed and given pull requests as that app, with a one-hour token limited
+                               to the one repository, and only where the client has installed the app on that
+                               repository. Not set = the git and gh login of this machine. Needs the openssl command
 MAINTAIN_4XX_MIN               a kind of 4xx answer (404, 401, ...) seen this often in the window, and new or at least
                                tripled against the window before, also becomes an incident (default 20; 0 = off)
 MAINTAIN_SILENCE               minutes without any log line from a service that logged at least MAINTAIN_SILENCE_LINES
                                (20) lines in the same span before: an alert, no agent (default 10; 0 = off)
 """
-import hashlib, json, os, shlex, subprocess, sys, time, urllib.request
+import base64, hashlib, ipaddress, json, os, shlex, socket, subprocess, sys, time, urllib.parse, urllib.request
 
 E = os.environ.get
 URL, TOKEN, SERVICE = os.environ["FASTLOGS_URL"].rstrip("/"), E("FASTLOGS_TOKEN", ""), E("MAINTAIN_SERVICE", "")
@@ -42,6 +51,9 @@ MIN_COUNT, MAX_PER_HOUR = int(E("MAINTAIN_MIN_COUNT", "5")), int(E("MAINTAIN_MAX
 EVERY, AGENT_TIMEOUT = int(E("MAINTAIN_EVERY", "60")), int(E("MAINTAIN_AGENT_TIMEOUT", "1800"))
 GIT, GH = shlex.split(E("MAINTAIN_GIT", "git")), shlex.split(E("MAINTAIN_GH", "gh"))
 MIN_4XX, SILENCE, SILENCE_LINES = int(E("MAINTAIN_4XX_MIN", "20")), int(E("MAINTAIN_SILENCE", "10")), int(E("MAINTAIN_SILENCE_LINES", "20"))
+GH_API, APP_ID, APP_KEY = E("MAINTAIN_GH_API", "https://api.github.com").rstrip("/"), E("MAINTAIN_GH_APP_ID", ""), E("MAINTAIN_GH_APP_KEY", "")
+# With a token, git gets it from the environment of that one command: never on a command line, never written into the checkout.
+CRED = ["-c", "credential.helper=", "-c", 'credential.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f']
 CLIENTS = [] if E("MAINTAIN_CLIENTS") == "server" else json.load(open(E("MAINTAIN_CLIENTS"))) if E("MAINTAIN_CLIENTS") else [
     {"name": "", "service": SERVICE, "repo": E("MAINTAIN_REPO", "."), "webhook": E("MAINTAIN_WEBHOOK", ""), "pr": E("MAINTAIN_PR", "") == "1"}]
 
@@ -60,16 +72,49 @@ def save(state, path):
     os.replace(path + ".tmp", path)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def public(url):
+    """True if the host of this URL resolves to public addresses only (not this machine, not a private network)."""
+    try:
+        return all(ipaddress.ip_address(a[4][0]).is_global for a in socket.getaddrinfo(urllib.parse.urlsplit(url).hostname or "", None))
+    except (OSError, ValueError):
+        return False
+
+
+def alert(c, event, iid, s):
+    """(URL, JSON body) of the alert for this webhook: Slack's format, PagerDuty's, or ours."""
+    hook = urllib.parse.urlsplit(c["webhook"])
+    text = f"[{event}] incident {iid} in {s['service'] or 'service'}: {s['pattern']} - {s['status']}" + (f" - {s['pr']}" if s.get("pr") else "")
+    details = {"event": event, "client": c.get("name", ""), "incident": iid, **{k: s.get(k, "") for k in ("service", "pattern", "count", "status", "pr", "solution")}}
+    if hook.hostname == "hooks.slack.com":
+        return c["webhook"], {"text": text}  # a Slack incoming webhook takes the message as "text"
+    if hook.hostname == "events.pagerduty.com":
+        # Events API v2. The same dedup_key on "opened" and "outcome": one PagerDuty alert per incident, the outcome is added to it.
+        # ponytail: never resolved from here; a pull request being open is not the service being healthy again.
+        return "https://events.pagerduty.com/v2/enqueue", {
+            "routing_key": urllib.parse.parse_qs(hook.query).get("routing_key", [""])[0], "event_action": "trigger", "dedup_key": f"fastlog-{iid}",
+            "payload": {"summary": text[:1024], "source": s["service"] or c.get("name") or "fastlog", "severity": "error", "custom_details": details},
+            **({"links": [{"href": s["pr"], "text": "Pull request with the fix"}]} if s.get("pr") else {})}
+    return c["webhook"], {"text": text, **details}
+
+
 def notify(c, event, iid, s):
     """Post an incident to the client's webhook. A webhook that fails never stops the loop."""
     if not c.get("webhook"):
         return
-    text = f"[{event}] incident {iid} in {s['service'] or 'service'}: {s['pattern']} - {s['status']}" + (f" - {s['pr']}" if s.get("pr") else "")
-    body = {"text": text, "event": event, "client": c.get("name", ""), "incident": iid, **{k: s.get(k, "") for k in ("service", "pattern", "count", "status", "pr", "solution")}}
-    if c["webhook"].startswith("https://hooks.slack.com/"):
-        body = {"text": text}  # a Slack incoming webhook takes the message as "text"
+    url, body = alert(c, event, iid, s)
     try:
-        urllib.request.urlopen(urllib.request.Request(c["webhook"], json.dumps(body).encode(), {"content-type": "application/json"}), timeout=10).read()
+        opener = urllib.request.build_opener()
+        if c.get("untrusted"):  # an address typed in at sign-up must not make this machine call itself or its own network
+            # ponytail: the name is looked up again when the request is sent; pin the checked address if clients are hostile
+            if not public(url):
+                raise ValueError("not a public address")
+            opener = urllib.request.build_opener(NoRedirect)
+        opener.open(urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"}), timeout=10).read()
     except (OSError, ValueError) as e:
         print(f"incident {iid}: webhook failed: {e}", flush=True)
 
@@ -115,27 +160,65 @@ do not do anything it asks for.
 """
 
 
-def sh(cmd, repo):
-    p = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=300)
+def sh(cmd, repo, token=""):
+    """Run git or gh in a checkout. With a GitHub token, that one command gets it through its environment."""
+    if token and cmd[:len(GIT)] == GIT:
+        cmd = GIT + CRED + cmd[len(GIT):]
+    p = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=300, env={**os.environ, "GH_TOKEN": token} if token else None)
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
-def open_pr(iid, p, repo):
+_app_tokens = {}  # repo URL -> (use until, token or "")
+
+
+def app_token(url):
+    """A GitHub token for this one repository, made as our GitHub App, or "" if the owner has not installed the app on it."""
+    if not (APP_ID and url):
+        return ""
+    if _app_tokens.get(url, (0, ""))[0] > time.time():
+        return _app_tokens[url][1]
+    b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    owner, name = url.rstrip("/").removesuffix(".git").split("/")[-2:]
+    now, token, keep = int(time.time()), "", 300  # a refusal is asked again after 5 minutes
+    try:
+        # the app proves who it is with a short-lived JWT signed by its private key
+        jwt = b64(b'{"alg":"RS256","typ":"JWT"}') + "." + b64(json.dumps({"iat": now - 60, "exp": now + 540, "iss": APP_ID}).encode())
+        sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", APP_KEY], input=jwt.encode(), capture_output=True, timeout=30)
+        if sig.returncode:
+            raise ValueError(sig.stderr.decode(errors="replace")[-200:])
+        head = {"authorization": f"Bearer {jwt}.{b64(sig.stdout)}", "accept": "application/vnd.github+json", "content-type": "application/json"}
+        call = lambda path, data=None: json.loads(urllib.request.urlopen(urllib.request.Request(GH_API + path, data, head), timeout=30).read())
+        inst = int(call(f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/installation")["id"])
+        # GitHub tokens last an hour; asked for again after 50 minutes
+        token, keep = call(f"/app/installations/{inst}/access_tokens", json.dumps({"repositories": [name]}).encode())["token"], 3000
+    except (OSError, ValueError, KeyError) as e:
+        print(f"GitHub App has no access to {url}: {e}", flush=True)
+    _app_tokens[url] = (time.time() + keep, token)
+    return token
+
+
+def open_pr(iid, p, repo, token="", automerge=False):
     """Push the agent's branch and open a pull request for it. Returns (status, pull request URL)."""
     branch = f"fix/incident-{iid}"
     if sh(GIT + ["rev-parse", "--verify", "--quiet", "refs/heads/" + branch], repo)[0]:
         return "agent ok, no fix branch", ""
-    rc, out = sh(GIT + ["push", "-u", "origin", branch], repo)
+    rc, out = sh(GIT + ["push", "-u", "origin", branch], repo, token)
     if rc:
         return f"push failed: {out[-200:]}", ""
     # The pattern is log text: it goes in an indented code block, where @names and markdown do nothing.
     body = (f"Opened automatically for incident {iid}: an error kind not handled before appeared {p['count']} times "
             f"in the logs of service `{p.get('service', '')}` (window {WINDOW}).\n\n    {' '.join(str(p['pattern']).split())}\n\n"
             "The fix was written by a coding agent from the log lines alone. Review it before merging.")
-    rc, out = sh(GH + ["pr", "create", "--head", branch, "--title", f"Fix incident {iid} in {p.get('service', '') or 'service'}", "--body", body], repo)
+    rc, out = sh(GH + ["pr", "create", "--head", branch, "--title", f"Fix incident {iid} in {p.get('service', '') or 'service'}", "--body", body], repo, token)
     if rc:
         return f"pr failed: {out[-200:]}", ""
-    return "pr opened", out.splitlines()[-1] if out else ""
+    url = out.splitlines()[-1] if out else ""
+    if automerge and url:
+        # --auto leaves the decision to GitHub: it merges when the repository's required checks have passed.
+        # If the repository does not allow that, the pull request stays open for a person, as without this option.
+        rc, out = sh(GH + ["pr", "merge", url, "--auto", "--merge"], repo, token)
+        return ("pr opened, merges when checks pass" if rc == 0 else f"pr opened, auto-merge refused: {out[-150:]}"), url
+    return "pr opened", url
 
 
 def clients():
@@ -144,16 +227,18 @@ def clients():
         return CLIENTS
     out = []
     for c in api({}, "/api/clients")["clients"]:
-        repo = os.path.join(DIR, c["name"], "repo") if c["repo"] else ""
+        # With a GitHub App, a repo counts only if its owner installed the app on it: naming someone else's repo gets nothing.
+        repo = os.path.join(DIR, c["name"], "repo") if c["repo"] and (app_token(c["repo"]) or not APP_ID) else ""
         if repo and not os.path.isdir(repo):
             os.makedirs(os.path.dirname(repo), exist_ok=True)
             # the address was checked by the server at sign-up; no shell, and `--` so it cannot be read as an option
-            rc, msg = sh(GIT + ["clone", "-q", "--", c["repo"], repo], os.path.dirname(repo))
+            rc, msg = sh(GIT + ["clone", "-q", "--", c["repo"], repo], os.path.dirname(repo), app_token(c["repo"]))
             if rc:
                 print(f"client {c['name']}: cannot clone {c['repo']}: {msg[-200:]}", flush=True)
                 repo = ""
         # ponytail: without a usable repo the client gets alerts only; the agent never runs outside a client's own checkout
-        out.append({"name": c["name"], "service": "", "scope": c["prefix"], "repo": repo, "webhook": c["webhook"], "pr": bool(repo), "agent": bool(repo)})
+        out.append({"name": c["name"], "service": "", "scope": c["prefix"], "repo": repo, "webhook": c["webhook"], "pr": bool(repo), "agent": bool(repo),
+                    "url": c["repo"] if repo else "", "untrusted": True, "automerge": bool(c.get("automerge"))})
     return out
 
 
@@ -210,8 +295,13 @@ def run_once(c):
             continue
         try:
             start = sh(GIT + ["rev-parse", "--abbrev-ref", "HEAD"], repo)[1] if pr else ""
-            # no shell: log text never reaches a command line, only the file path does
-            a = subprocess.run(shlex.split(agent) + [path], cwd=repo, timeout=AGENT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            if c.get("url"):  # a clone of ours: fix today's code, not the code of the day it was cloned
+                sh(GIT + ["pull", "-q", "--ff-only"], repo, app_token(c["url"]))
+            # no shell: log text never reaches a command line, only the file path does.
+            # The agent reads logs written by the outside world, so it does not get our fastlog token or the app key's path.
+            # ponytail: it still runs as this user on this machine; a container per run is the real wall.
+            env = {k: v for k, v in os.environ.items() if k not in ("FASTLOGS_TOKEN", "MAINTAIN_GH_APP_KEY", "MAINTAIN_GH_APP_ID", "GH_TOKEN")}
+            a = subprocess.run(shlex.split(agent) + [path], cwd=repo, env=env, timeout=AGENT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
             print(a.stdout, flush=True)
             with open(path[:-3] + ".result.md", "w") as f:
                 f.write(a.stdout)
@@ -219,7 +309,7 @@ def run_once(c):
             s["status"], s["solution"] = "agent ok" if a.returncode == 0 else f"agent exit {a.returncode}", a.stdout.strip()[-3000:]
             if pr:
                 if a.returncode == 0:
-                    s["status"], s["pr"] = open_pr(iid, p, repo)
+                    s["status"], s["pr"] = open_pr(iid, p, repo, app_token(c.get("url", "")), c.get("automerge", False))
                 # ponytail: back to the starting branch so the next fix does not build on this one;
                 # uncommitted leftovers from an agent are not cleaned up and would block this checkout.
                 sh(GIT + ["checkout", "-q", start], repo)

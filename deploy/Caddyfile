@@ -1,0 +1,5 @@
+# HTTPS in front of fastlog. Caddy gets and renews the certificate itself; the domain must point at this machine
+# and ports 80 and 443 must be open. fastlog itself stays on 127.0.0.1.
+logs.example.com {
+	reverse_proxy 127.0.0.1:8765
+}

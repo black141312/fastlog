@@ -1,0 +1,17 @@
+[Unit]
+Description=fastlog maintainer (incidents, fixes, alerts)
+After=fastlog.service
+Wants=fastlog.service
+
+[Service]
+User=fastlog
+WorkingDirectory=/opt/fastlog
+EnvironmentFile=/etc/fastlog.env
+# it reaches the server on this machine, not through the public address
+Environment=FASTLOGS_URL=http://127.0.0.1:8765
+ExecStart=/usr/bin/python3 /opt/fastlog/maintain/maintainer.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

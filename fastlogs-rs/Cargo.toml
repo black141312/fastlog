@@ -10,4 +10,5 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rusqlite = { version = "0.32", features = ["bundled"] }   # views, alerts, audit: the same SQLite file the Python server uses
 serde_json = { version = "1", features = ["float_roundtrip"] }   # without it, floats from ClickHouse can change in the last digit
 regex = "1"
+ring = "0.17"   # SHA-256 of access tokens; already in the build through rustls, so nothing new is compiled
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
