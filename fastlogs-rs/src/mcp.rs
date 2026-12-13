@@ -192,11 +192,14 @@ async fn call(a: &App, name: &str, p: &Map<String, Value>) -> Res<Value> {
     let v = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
     let (eng, from, to) = (&a.eng, v("time_from"), v("time_to"));
     let url = |sql: &str, from: &Value, to: &Value, chart: &str| Some(chart_url(&a.base, sql, from, to, chart));
+    if !engine::scope().is_empty() && matches!(name, "list_alerts" | "create_alert" | "alert_history" | "save_view" | "list_views" | "run_view") {
+        return engine::scoped_denied("saved views and alerts");
+    }
     Ok(match name {
         "describe_schema" => json!(engine::SCHEMA_DOC),
         "timeseries" => {
             let sql = engine::timeseries_sql(s("metric"), s("group_by"), s("service"), s("level"), &from, &to)?;
-            compact(&eng.query(&sql, &from, &to, 5000, 5.0, false).await?, i("max_rows"), url(&sql, &from, &to, "line"))
+            compact(&eng.query(&sql, &from, &to, 5000, 5.0, true).await?, i("max_rows"), url(&sql, &from, &to, "line"))
         }
         "search_logs" => {
             let sql = engine::search_sql(s("text"), s("service"), s("level"), i("limit"));

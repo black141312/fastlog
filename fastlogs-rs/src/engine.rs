@@ -176,6 +176,36 @@ pub fn timeseries_sql(metric: &str, group_by: &str, service: &str, level: &str, 
     ))
 }
 
+tokio::task_local! {
+    /// The service-name prefix the current request is limited to; set by the auth layer for a scoped token.
+    pub static SCOPE: String;
+}
+
+/// The current request's service prefix, or "" when it may see everything.
+pub fn scope() -> String {
+    SCOPE.try_with(|s| s.clone()).unwrap_or_default()
+}
+
+/// Every table that holds client data. All of them have a `service` column.
+const SCOPED_TABLES: [&str; 6] = ["logs", "logs_1m", "logs_1h", "logs_1h_dims", "ai_spans", "ai_calls_1m"];
+
+/// The ClickHouse setting that limits every read of those tables to the current scope ("" when unscoped).
+/// ClickHouse applies it wherever a table is read, also in subqueries and joins.
+pub fn scope_filter() -> String {
+    let p = scope();
+    if p.is_empty() {
+        return String::new();
+    }
+    // the prefix is [A-Za-z0-9_.-] only (checked when the tokens are read), so it needs no escaping
+    let tables: Vec<String> = SCOPED_TABLES.iter().map(|t| format!("'{t}': 'startsWith(service, \\'{p}\\')'")).collect();
+    format!("additional_table_filters = {{{}}}", tables.join(", "))
+}
+
+/// Error for something a scoped token may not do.
+pub fn scoped_denied<T>(what: &str) -> Res<T> {
+    err(format!("{what} is not available to a token limited to one service prefix"))
+}
+
 pub struct Engine {
     http: reqwest::Client,
     url: String,
@@ -243,6 +273,11 @@ impl Engine {
             second.sql.as_str()
         } else {
             if !trusted {
+                // ponytail: no raw SQL for scoped tokens. The table filter below would still apply, but SQL can
+                // also reach system tables and views; SPL and the built-in endpoints only read the scoped tables.
+                if !scope().is_empty() {
+                    return scoped_denied("raw SQL (use SPL or the search endpoints)");
+                }
                 guard(sql)?;
             }
             sql
@@ -256,6 +291,8 @@ impl Engine {
             "{expanded}\nSETTINGS readonly = 1, max_execution_time = {max_seconds:?}, max_result_rows = {}, result_overflow_mode = 'break', output_format_json_quote_64bit_integers = 0, max_threads = 4",
             limit + 1
         );
+        let filter = scope_filter();
+        let fin = if filter.is_empty() { fin } else { format!("{fin}, {filter}") };
         let body = self.raw(&fin, "JSONCompact").await.map_err(|m| QueryError(ch_msg(&m)))?;
         let body: Value = if body.trim().is_empty() { json!({}) } else { serde_json::from_str(&body).map_err(|e| QueryError(format!("bad response from ClickHouse: {e}")))? };
         let mut rows = body["data"].as_array().cloned().unwrap_or_default();
@@ -309,7 +346,7 @@ impl Engine {
         if events.len() > 10000 {
             return err("at most 10,000 events per request");
         }
-        let now = now_ms();
+        let (now, scope) = (now_ms(), scope());
         let mut lines = Vec::with_capacity(events.len());
         for (i, ev) in events.iter().enumerate() {
             let wrapped;
@@ -325,6 +362,9 @@ impl Engine {
             };
             let level = match text(&ev["level"], 20) { l if l.is_empty() => "INFO".to_string(), l => l.to_uppercase() };
             let service = match text(&ev["service"], 200) { s if s.is_empty() => "unknown".to_string(), s => s };
+            if !service.starts_with(&scope) {
+                return err(format!("event {i}: service `{service}` must start with `{scope}` for this token"));
+            }
             lines.push(json!({
                 "ts": iso_ms(ms), "service": service, "level": level, "host": text(&ev["host"], 200),
                 "status": int(&ev["status"], 65535).map_err(|e| QueryError(format!("event {i}: status {e}")))?,
@@ -342,6 +382,9 @@ impl Engine {
     }
 
     pub async fn stats(&self) -> Res<Value> {
+        if !scope().is_empty() {
+            return scoped_denied("table statistics");
+        }
         // ponytail: single server only; engine.py's clusterAllReplicas branch comes with cluster support.
         let r = self.raw(
             "SELECT table, sum(rows) AS rows, sum(bytes_on_disk) AS disk, sum(data_uncompressed_bytes) AS raw, count() AS parts \

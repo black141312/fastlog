@@ -31,7 +31,7 @@ use std::time::Instant;
 struct App {
     eng: Engine,
     meta: meta::Meta,
-    tokens: Vec<(String, String)>, // (name, secret)
+    tokens: Vec<(String, String, String)>, // (name, secret, service prefix it is limited to or "")
     web: String,
     base: String,          // public URL of this server, for chart links in MCP results
     http: reqwest::Client, // for the Claude API
@@ -217,24 +217,30 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 /// With FASTLOGS_TOKENS set, every /api and /mcp request needs `Authorization: Bearer <secret>`.
+/// A token written `name:secret:prefix` only reads and writes services whose name starts with the prefix.
 async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
-    let mut who = "anonymous".to_string();
+    let (mut who, mut scope) = ("anonymous".to_string(), String::new());
     if !a.tokens.is_empty() && (req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/mcp")) {
         let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
         let given = given.strip_prefix("Bearer ").unwrap_or(given).trim();
         // every token is checked, so timing does not reveal which name matched
-        let found = a.tokens.iter().fold(None, |hit: Option<&String>, (name, secret)| if same(secret, given) { hit.or(Some(name)) } else { hit });
-        let Some(name) = found else {
+        let found = a.tokens.iter().fold(None, |hit: Option<&(String, String, String)>, t| if same(&t.1, given) { hit.or(Some(t)) } else { hit });
+        let Some((name, _, prefix)) = found else {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Bearer")],
                 Json(json!({"error": "missing or wrong access token (send Authorization: Bearer <token>)"})),
             ).into_response();
         };
-        who = name.clone();
+        (who, scope) = (name.clone(), prefix.clone());
+        // Views, alerts, the audit log and table statistics are shared by all clients: not for scoped tokens.
+        let path = req.uri().path();
+        if !scope.is_empty() && ["/api/views", "/api/alerts", "/api/audit", "/api/stats"].iter().any(|p| path.starts_with(p)) {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "not available to a token limited to one service prefix"}))).into_response();
+        }
     }
     req.extensions_mut().insert(Who(who)); // the audit log records this name
-    next.run(req).await
+    engine::SCOPE.scope(scope, next.run(req)).await
 }
 
 fn env(k: &str, default: &str) -> String {
@@ -255,10 +261,18 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let mut tokens: Vec<(String, String)> = env("FASTLOGS_TOKENS", "").split(',').filter_map(|p| p.split_once(':')).map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    // name:secret, or name:secret:prefix to limit the token to services whose name starts with prefix
+    let mut tokens: Vec<(String, String, String)> = env("FASTLOGS_TOKENS", "").split(',').filter_map(|p| p.split_once(':')).map(|(n, rest)| {
+        let (secret, prefix) = rest.split_once(':').unwrap_or((rest, ""));
+        (n.to_string(), secret.to_string(), prefix.to_string())
+    }).collect();
+    if let Some(bad) = tokens.iter().find(|t| !t.2.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))) {
+        eprintln!("FASTLOGS_TOKENS: the service prefix of token `{}` may only contain letters, digits, `_`, `.` and `-`", bad.0);
+        std::process::exit(2);
+    }
     if let Ok(tok) = std::env::var("FASTLOGS_TOKEN") {
         if !tok.is_empty() {
-            tokens.push(("user".into(), tok));
+            tokens.push(("user".into(), tok, String::new()));
         }
     }
     let meta = meta::Meta::open(&env("FASTLOGS_DATA", "data")).unwrap_or_else(|e| {
