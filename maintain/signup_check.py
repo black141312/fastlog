@@ -1,0 +1,140 @@
+"""Check self-serve sign-up end to end: a client signs up on the Rust server, gets a token limited to its own
+services, and the maintainer (MAINTAIN_CLIENTS=server) picks it up, clones its repo and handles its incidents,
+including a burst of 404s and a service that went quiet. Fake git, gh and agent: no network, no model.
+
+    cargo build --release --manifest-path fastlogs-rs/Cargo.toml
+    python maintain/signup_check.py     # from the repo root; needs FASTLOGS_CLICKHOUSE_URL
+"""
+import json, os, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request
+
+PORT, TMP = 8788, "/tmp/fastlogs-signup"
+BASE, ADMIN, CODE = f"http://127.0.0.1:{PORT}", secrets.token_hex(16), secrets.token_hex(8)
+R = "".join(secrets.choice("abcdefghij") for _ in range(6))  # fresh names per run
+N1, N2, N3 = f"one{R}", f"two{R}", f"three{R}"
+shutil.rmtree(TMP, ignore_errors=True)
+os.makedirs(f"{TMP}/meta")
+for name, code in {"git.py": "import os, sys\nopen(os.path.join(os.path.dirname(__file__), 'git.log'), 'a').write(repr(sys.argv[1:]) + '\\n')\n"
+                             "if sys.argv[1] == 'clone': os.makedirs(sys.argv[-1])\nprint('main')\n",
+                   "gh.py": "print('https://example.test/pull/7')\n",
+                   "agent.py": "open('ran.txt', 'a').write('x')\nprint('## Summary')\nprint('fixed')\n"}.items():
+    with open(f"{TMP}/{name}", "w") as f:
+        f.write(code)
+ENV = {**os.environ, "FASTLOGS_PORT": str(PORT), "FASTLOGS_DATA": f"{TMP}/meta", "FASTLOGS_ALERTS": "0", "FASTLOGS_TOKENS": f"admin:{ADMIN}",
+       "FASTLOGS_SIGNUP_CODE": CODE, "FASTLOGS_URL": BASE, "FASTLOGS_TOKEN": ADMIN, "MAINTAIN_CLIENTS": "server", "MAINTAIN_DIR": f"{TMP}/inc",
+       "MAINTAIN_MAX_PER_HOUR": "10", "MAINTAIN_AGENT": f"{sys.executable} {TMP}/agent.py", "MAINTAIN_GIT": f"{sys.executable} {TMP}/git.py",
+       "MAINTAIN_GH": f"{sys.executable} {TMP}/gh.py"}
+NOW = int(time.time() * 1000)
+RANGE = {"from": NOW - 3_600_000, "to": NOW + 600_000}
+failed = 0
+
+
+def check(name, ok, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f"   {str(detail)[:400]}" if detail and not ok else ""), flush=True)
+
+
+def api(path, body=None, token=None, headers=None):
+    """(HTTP status, response text)"""
+    h = {"content-type": "application/json", **({"authorization": f"Bearer {token}"} if token else {}), **(headers or {})}
+    try:
+        return 200, urllib.request.urlopen(urllib.request.Request(BASE + path, None if body is None else json.dumps(body).encode(), h), timeout=30).read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()[:400]
+
+
+def start():
+    srv = subprocess.Popen(["./fastlogs-rs/target/release/fastlogs"], env=ENV, stdout=open(f"{TMP}/server.log", "a"), stderr=subprocess.STDOUT)
+    for _ in range(400):
+        try:
+            if api("/signup")[0] == 200:
+                return srv
+        except OSError:
+            time.sleep(0.05)
+    sys.exit(f"the server did not start, see {TMP}/server.log")
+
+
+def signup(name, **more):
+    return api("/api/signup", {"code": CODE, "name": name, **more})
+
+
+def events(svc, n, text, level="ERROR", status=0, ago_ms=0):
+    return [{"ts": NOW - ago_ms - (n - i) * 10, "service": svc, "level": level, "host": "web-1", "status": status, "message": text.format(i=1000 + i)} for i in range(n)]
+
+
+srv = start()
+try:
+    code, text = api("/signup")
+    check("the sign-up page is served without a token", code == 200 and "Create my token" in text)
+    check("with sign-up on, the API needs a token even before any client exists", api("/api/schema")[0] == 401)
+    check("wrong sign-up code is refused", api("/api/signup", {"code": "nope", "name": N1})[0] == 403)
+    for what, body in {"a name with other characters": {"name": "Bad-Name"}, "a name that is too short": {"name": "ab"},
+                       "a repo that is not a GitHub address": {"name": N1, "repo": "https://evil.example/x/y"},
+                       "a repo that looks like an option": {"name": N1, "repo": "--upload-pack=touch /tmp/x"},
+                       "a webhook that is not https": {"name": N1, "webhook": "http://127.0.0.1:8080/hook"}}.items():
+        check(f"{what} is refused", api("/api/signup", {"code": CODE, **body})[0] == 400)
+    check("nothing was created by the refused sign-ups", json.loads(api("/api/clients", token=ADMIN)[1])["clients"] == [])
+
+    code, text = signup(N1)
+    one = json.loads(text) if code == 200 else {}
+    check("sign-up returns a token and the client's service prefix", code == 200 and len(one.get("token", "")) == 48 and one.get("service_prefix") == N1 + "-", text)
+    code, text = signup(N2, repo="https://github.com/example/shop")
+    two = json.loads(text) if code == 200 else {}
+    check("second client signs up with a repo", code == 200 and two.get("token") not in (None, one.get("token")), text)
+    check("third client signs up with a webhook", signup(N3, webhook="https://hooks.example.test/abc")[0] == 200)
+    check("a taken name is refused", signup(N1)[0] == 409)
+    T1, T2 = one.get("token", "x"), two.get("token", "y")
+
+    check("the new token writes its own services", api("/api/ingest", events(N1 + "-api", 10, "db timeout after {i} ms"), T1)[0] == 200)
+    check("the new token cannot write another client's services", api("/api/ingest", events(N2 + "-api", 2, "x {i}"), T1)[0] == 400)
+    check("a client token cannot list the clients", api("/api/clients", token=T1)[0] == 403)
+    code, text = api("/api/clients", token=ADMIN)
+    listed = {c["name"]: c for c in json.loads(text)["clients"]} if code == 200 else {}
+    check("the admin token lists the clients with repo and webhook, without tokens",
+          sorted(listed) == sorted([N1, N2, N3]) and listed[N2]["repo"].endswith("/example/shop") and listed[N3]["webhook"].endswith("/abc")
+          and T1 not in text and T2 not in text and "secret" not in text, text)
+
+    srv.terminate()
+    srv.wait()
+    srv = start()
+    check("after a server restart the client's token still works", api("/api/schema", token=T1)[0] == 200)
+
+    api("/api/ingest", events(N2 + "-api", 10, "cache node {i} unreachable"), T2)
+    api("/api/ingest", events(N1 + "-api", 25, "GET /missing/{i} not found", "INFO", 404), T1)
+    api("/api/ingest", events(N1 + "-quiet", 30, "heartbeat {i}", "INFO", 200, ago_ms=15 * 60_000), T1)
+    for _ in range(100):  # until all rows are visible
+        code, text = api("/api/query", {"sql": f"SELECT count() FROM logs WHERE $__timeFilter(ts) AND (startsWith(service, '{N1}-') OR startsWith(service, '{N2}-'))", **RANGE}, ADMIN)
+        if code == 200 and json.loads(text)["rows"][0][0] == 75:
+            break
+        time.sleep(0.1)
+    check("all 75 test events are stored", code == 200 and json.loads(text)["rows"][0][0] == 75, text)
+
+    by_service = {"sql": "| stats count by service", **RANGE}
+    code, text = api("/api/query", by_service, ADMIN, {"x-fastlogs-scope": N1 + "-"})
+    check("admin token with X-Fastlogs-Scope sees that client only", code == 200 and N1 in text and N2 not in text, text)
+    check("a scope header with other characters is refused", api("/api/query", by_service, ADMIN, {"x-fastlogs-scope": "a' OR 1=1 --"})[0] == 400)
+    code, text = api("/api/query", by_service, T2, {"x-fastlogs-scope": N1 + "-"})
+    check("a client token cannot widen itself with the scope header", code == 200 and N2 in text and N1 not in text, text)
+
+    p = subprocess.run([sys.executable, "maintain/maintainer.py", "--once"], env=ENV, capture_output=True, text=True)
+    print("    | " + (p.stdout + p.stderr).strip().replace("\n", "\n    | "), flush=True)
+    state = lambda n: list(json.load(open(f"{TMP}/inc/{n}/state.json")).values()) if os.path.exists(f"{TMP}/inc/{n}/state.json") else []
+    s1, s2 = state(N1), state(N2)
+    pats = lambda s: sorted(x["pattern"] for x in s)
+    check("maintainer serves the signed-up clients", p.returncode == 0)
+    check("client without a repo: its error is reported, no agent", any("db timeout" in x["pattern"] and x["status"] == "reported" for x in s1), pats(s1))
+    check("a burst of 404s becomes an incident", any("missing" in x["pattern"] for x in s1), pats(s1))
+    check("a service that went quiet becomes an incident", any(x["service"] == N1 + "-quiet" and "no log lines" in x["pattern"] for x in s1), pats(s1))
+    check("no incident for the services that are still logging", len(s1) == 3 and len(s2) == 1, f"{pats(s1)} {pats(s2)}")
+    gitlog = open(f"{TMP}/git.log").read() if os.path.exists(f"{TMP}/git.log") else ""
+    repo2 = f"{TMP}/inc/{N2}/repo"
+    check("client with a repo: it was cloned into the client's own folder", f"['clone', '-q', '--', 'https://github.com/example/shop', '{repo2}']" in gitlog, gitlog)
+    check("the agent ran in that clone and a pull request was opened", os.path.exists(f"{repo2}/ran.txt") and len(s2) == 1 and s2[0]["status"] == "pr opened" and "cache node" in s2[0]["pattern"],
+          [x["status"] for x in s2])
+    check("the agent ran nowhere else", not os.path.exists("ran.txt") and not os.path.exists(f"{TMP}/inc/{N1}/ran.txt"))
+    check("each client's incidents hold only its own errors", not any("cache node" in x["pattern"] for x in s1) and not any("db timeout" in x["pattern"] or "missing" in x["pattern"] for x in s2))
+finally:
+    srv.terminate()
+    srv.wait()
+print(f"{'FAILED: ' + str(failed) if failed else 'all passed'}")
+sys.exit(1 if failed else 0)

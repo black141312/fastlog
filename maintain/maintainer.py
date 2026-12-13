@@ -25,6 +25,13 @@ MAINTAIN_CLIENTS               JSON file with a list of clients, each {"name", "
                                MAINTAIN_SERVICE / _REPO / _WEBHOOK / _PR are not used. "token" is the client's own
                                fastlog token (name:secret:prefix on the server), so its logs are read with it and
                                the server keeps other clients' logs out; without it FASTLOGS_TOKEN is used
+                               MAINTAIN_CLIENTS=server: serve the clients that signed up on the fastlog server
+                               (GET /api/clients, needs a full-access FASTLOGS_TOKEN), read again every round.
+                               A client's repo is cloned to MAINTAIN_DIR/<name>/repo; without a repo it only gets alerts
+MAINTAIN_4XX_MIN               a kind of 4xx answer (404, 401, ...) seen this often in the window, and new or at least
+                               tripled against the window before, also becomes an incident (default 20; 0 = off)
+MAINTAIN_SILENCE               minutes without any log line from a service that logged at least MAINTAIN_SILENCE_LINES
+                               (20) lines in the same span before: an alert, no agent (default 10; 0 = off)
 """
 import hashlib, json, os, shlex, subprocess, sys, time, urllib.request
 
@@ -34,12 +41,16 @@ AGENT, DIR, WINDOW = E("MAINTAIN_AGENT", ""), E("MAINTAIN_DIR", "incidents"), E(
 MIN_COUNT, MAX_PER_HOUR = int(E("MAINTAIN_MIN_COUNT", "5")), int(E("MAINTAIN_MAX_PER_HOUR", "3"))
 EVERY, AGENT_TIMEOUT = int(E("MAINTAIN_EVERY", "60")), int(E("MAINTAIN_AGENT_TIMEOUT", "1800"))
 GIT, GH = shlex.split(E("MAINTAIN_GIT", "git")), shlex.split(E("MAINTAIN_GH", "gh"))
-CLIENTS = json.load(open(E("MAINTAIN_CLIENTS"))) if E("MAINTAIN_CLIENTS") else [
+MIN_4XX, SILENCE, SILENCE_LINES = int(E("MAINTAIN_4XX_MIN", "20")), int(E("MAINTAIN_SILENCE", "10")), int(E("MAINTAIN_SILENCE_LINES", "20"))
+CLIENTS = [] if E("MAINTAIN_CLIENTS") == "server" else json.load(open(E("MAINTAIN_CLIENTS"))) if E("MAINTAIN_CLIENTS") else [
     {"name": "", "service": SERVICE, "repo": E("MAINTAIN_REPO", "."), "webhook": E("MAINTAIN_WEBHOOK", ""), "pr": E("MAINTAIN_PR", "") == "1"}]
 
 
-def api(c, path, body):
-    req = urllib.request.Request(URL + path, json.dumps(body).encode(), {"content-type": "application/json", "authorization": f"Bearer {c.get('token') or TOKEN}"})
+def api(c, path, body=None):
+    headers = {"content-type": "application/json", "authorization": f"Bearer {c.get('token') or TOKEN}"}
+    if c.get("scope"):  # our full-access token, limited by the server to this client's services for this request
+        headers["x-fastlogs-scope"] = c["scope"]
+    req = urllib.request.Request(URL + path, None if body is None else json.dumps(body).encode(), headers)
     return json.loads(urllib.request.urlopen(req, timeout=60).read())
 
 
@@ -55,6 +66,8 @@ def notify(c, event, iid, s):
         return
     text = f"[{event}] incident {iid} in {s['service'] or 'service'}: {s['pattern']} - {s['status']}" + (f" - {s['pr']}" if s.get("pr") else "")
     body = {"text": text, "event": event, "client": c.get("name", ""), "incident": iid, **{k: s.get(k, "") for k in ("service", "pattern", "count", "status", "pr", "solution")}}
+    if c["webhook"].startswith("https://hooks.slack.com/"):
+        body = {"text": text}  # a Slack incoming webhook takes the message as "text"
     try:
         urllib.request.urlopen(urllib.request.Request(c["webhook"], json.dumps(body).encode(), {"content-type": "application/json"}), timeout=10).read()
     except (OSError, ValueError) as e:
@@ -125,12 +138,57 @@ def open_pr(iid, p, repo):
     return "pr opened", out.splitlines()[-1] if out else ""
 
 
+def clients():
+    """The clients to serve this round."""
+    if E("MAINTAIN_CLIENTS") != "server":
+        return CLIENTS
+    out = []
+    for c in api({}, "/api/clients")["clients"]:
+        repo = os.path.join(DIR, c["name"], "repo") if c["repo"] else ""
+        if repo and not os.path.isdir(repo):
+            os.makedirs(os.path.dirname(repo), exist_ok=True)
+            # the address was checked by the server at sign-up; no shell, and `--` so it cannot be read as an option
+            rc, msg = sh(GIT + ["clone", "-q", "--", c["repo"], repo], os.path.dirname(repo))
+            if rc:
+                print(f"client {c['name']}: cannot clone {c['repo']}: {msg[-200:]}", flush=True)
+                repo = ""
+        # ponytail: without a usable repo the client gets alerts only; the agent never runs outside a client's own checkout
+        out.append({"name": c["name"], "service": "", "scope": c["prefix"], "repo": repo, "webhook": c["webhook"], "pr": bool(repo), "agent": bool(repo)})
+    return out
+
+
+def silent(c, d, state):
+    """Services that logged before and have gone quiet: an alert, nothing for an agent to fix from."""
+    now, span = int(time.time() * 1000), SILENCE * 60_000
+    count = lambda f, t: {r[0]: int(r[1]) for r in api(c, "/api/query", {"sql": "| stats count by service", "from": f, "to": t})["rows"]
+                          if not c.get("service") or r[0] == c["service"]}
+    before, after = count(now - 2 * span, now - span), count(now - span, now)
+    for svc, n in before.items():
+        iid = hashlib.sha1(f"{svc}\0silence\0{now // 3_600_000}".encode()).hexdigest()[:10]  # at most one per service per hour
+        if n < SILENCE_LINES or after.get(svc) or iid in state:
+            continue
+        s = state[iid] = {"at": time.time(), "service": svc, "pattern": f"no log lines for {SILENCE} minutes ({n} in the {SILENCE} minutes before)",
+                          "count": 0, "file": "", "status": "reported"}
+        print(f"incident {iid}: {svc}: {s['pattern']}", flush=True)
+        notify(c, "opened", iid, s)
+
+
 def run_once(c):
     d, repo, pr = os.path.join(DIR, c.get("name", "")), c.get("repo", "."), c.get("pr", False)
+    agent = AGENT if c.get("agent", True) else ""
     os.makedirs(d, exist_ok=True)
     spath = os.path.join(d, "state.json")
     state = json.load(open(spath)) if os.path.exists(spath) else {}
-    for p in api(c, "/api/find_errors", {"from": WINDOW, "service": c.get("service", ""), "limit": 50})["patterns"]:
+    if SILENCE:
+        silent(c, d, state)
+        save(state, spath)
+    found = api(c, "/api/find_errors", {"from": WINDOW, "service": c.get("service", ""), "limit": 50})["patterns"]
+    if MIN_4XX:
+        # 4xx answers are not errors to find_errors. A kind of them that is new or has tripled is treated as one.
+        svc = f' service="{c["service"]}"' if c.get("service") else ""
+        found += [p for p in api(c, "/api/patterns", {"from": WINDOW, "search": "status>=400 status<500" + svc, "limit": 50})["patterns"]
+                  if int(p["count"]) >= MIN_4XX and (p["change"] == "new" or float(p["change"][:-1]) >= 3)]
+    for p in found:
         iid = hashlib.sha1(f'{p.get("service", "")}\0{p["pattern"]}'.encode()).hexdigest()[:10]
         # ponytail: an error kind is handled once, ever. To have it handled again, delete its entry from state.json.
         if iid in state or int(p["count"]) < MIN_COUNT:
@@ -144,16 +202,16 @@ def run_once(c):
             f.write(incident_text(iid, p, ctx.get("rows", [])))
         # Saved before the agent starts: if this process dies mid-run, the incident is not handed out (and paid for) twice.
         s = state[iid] = {"at": time.time(), "service": p.get("service", ""), "pattern": p["pattern"], "count": p["count"], "file": path,
-                          "status": "agent running" if AGENT else "reported"}
+                          "status": "agent running" if agent else "reported"}
         save(state, spath)
         print(f"incident {iid}: {s['service']}: {s['pattern']}", flush=True)
         notify(c, "opened", iid, s)
-        if not AGENT:
+        if not agent:
             continue
         try:
             start = sh(GIT + ["rev-parse", "--abbrev-ref", "HEAD"], repo)[1] if pr else ""
             # no shell: log text never reaches a command line, only the file path does
-            a = subprocess.run(shlex.split(AGENT) + [path], cwd=repo, timeout=AGENT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            a = subprocess.run(shlex.split(agent) + [path], cwd=repo, timeout=AGENT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
             print(a.stdout, flush=True)
             with open(path[:-3] + ".result.md", "w") as f:
                 f.write(a.stdout)
@@ -176,7 +234,14 @@ def run_once(c):
 
 if __name__ == "__main__":
     while True:
-        for c in CLIENTS:
+        try:
+            todo = clients()
+        except OSError as e:
+            print(f"could not reach fastlog: {e}", flush=True)
+            todo = []
+            if "--once" in sys.argv:
+                sys.exit(1)
+        for c in todo:
             try:
                 run_once(c)
             except OSError as e:  # fastlog unreachable: try again next round

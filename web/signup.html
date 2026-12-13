@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fastlog: connect your service</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; color: #1a1a1a; background: #fafafa; }
+  h1 { font-size: 1.6rem; margin-bottom: .2rem; }
+  label { display: block; margin-top: 1rem; font-weight: 600; }
+  small { font-weight: 400; color: #555; }
+  input { width: 100%; box-sizing: border-box; padding: .55rem; font: inherit; border: 1px solid #bbb; border-radius: 6px; }
+  button { margin-top: 1.2rem; padding: .6rem 1.2rem; font: inherit; font-weight: 600; border: 0; border-radius: 6px; background: #1a1a1a; color: #fff; cursor: pointer; }
+  pre { background: #1a1a1a; color: #eee; padding: .8rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+  #error { color: #b00020; margin-top: 1rem; }
+  .warn { background: #fff4d6; padding: .6rem .8rem; border-radius: 6px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>Connect your service to fastlog</h1>
+<p>Send us your logs. When a new kind of error appears we find the cause, open a pull request with the fix and tell you.</p>
+
+<form id="form">
+  <label>Name <small>3 to 30 lowercase letters and digits; your services will be named <code>name-something</code></small>
+    <input name="name" required pattern="[a-z][a-z0-9]{2,29}" autocomplete="off"></label>
+  <label>Sign-up code <small>from the person who invited you</small>
+    <input name="code" required type="password" autocomplete="off"></label>
+  <label>GitHub repository <small>optional; where fixes are proposed</small>
+    <input name="repo" type="url" placeholder="https://github.com/owner/name"></label>
+  <label>Alert webhook <small>optional; a Slack incoming-webhook address, or any https address that accepts JSON</small>
+    <input name="webhook" type="url" placeholder="https://hooks.slack.com/services/..."></label>
+  <button>Create my token</button>
+  <p id="error" role="alert"></p>
+</form>
+
+<section id="done" hidden>
+  <h2>You are connected</h2>
+  <p class="warn">This token is shown once. Copy it now and keep it secret.</p>
+  <pre id="token"></pre>
+  <h3>1. Send a test log line</h3>
+  <pre id="curl"></pre>
+  <h3>2. Ship your service's logs</h3>
+  <p>With <a href="https://vector.dev">Vector</a> and the <code>shipper/vector.yaml</code> from the fastlog repository:</p>
+  <pre id="vector"></pre>
+  <h3>3. Ask about your logs from Claude Code</h3>
+  <pre id="mcp"></pre>
+  <p>Service names must start with <code id="prefix"></code>. Other names are refused.</p>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("error").textContent = "";
+  const body = Object.fromEntries(new FormData(e.target));
+  let r, d;
+  try {
+    r = await fetch("/api/signup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    d = await r.json();
+  } catch (err) {
+    $("error").textContent = "Could not reach the server.";
+    return;
+  }
+  if (!r.ok) {
+    $("error").textContent = d.error || "Sign-up failed.";
+    return;
+  }
+  // textContent only: nothing typed into the form is ever inserted as HTML
+  const svc = d.service_prefix + "api";
+  $("token").textContent = d.token;
+  $("prefix").textContent = d.service_prefix;
+  $("curl").textContent = `curl -X POST ${d.url}/api/ingest -H "Authorization: Bearer ${d.token}" -H "content-type: application/json" -d '[{"service":"${svc}","level":"INFO","message":"hello from ${d.name}"}]'`;
+  $("vector").textContent = `FASTLOGS_URL=${d.url} FASTLOGS_TOKEN=${d.token} FASTLOGS_SERVICE=${svc} FASTLOGS_LOG_FILES='/var/log/myservice/*.log' vector --dangerously-allow-env-var-interpolation --config shipper/vector.yaml`;
+  $("mcp").textContent = `claude mcp add --transport http fastlog ${d.mcp} --header "Authorization: Bearer ${d.token}"`;
+  $("form").hidden = true;
+  $("done").hidden = false;
+});
+</script>
+</body>
+</html>
