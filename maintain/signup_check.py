@@ -71,6 +71,7 @@ try:
     for what, body in {"a name with other characters": {"name": "Bad-Name"}, "a name that is too short": {"name": "ab"},
                        "a repo that is not a GitHub address": {"name": N1, "repo": "https://evil.example/x/y"},
                        "a repo that looks like an option": {"name": N1, "repo": "--upload-pack=touch /tmp/x"},
+                       "a list of repos with one bad address": {"name": N1, "repo": "https://github.com/example/shop https://evil.example/x/y"},
                        "a webhook that is not https": {"name": N1, "webhook": "http://127.0.0.1:8080/hook"}}.items():
         check(f"{what} is refused", api("/api/signup", {"code": CODE, **body})[0] == 400)
     check("nothing was created by the refused sign-ups", json.loads(api("/api/clients", token=ADMIN)[1])["clients"] == [])
@@ -78,9 +79,9 @@ try:
     code, text = signup(N1)
     one = json.loads(text) if code == 200 else {}
     check("sign-up returns a token and the client's service prefix", code == 200 and len(one.get("token", "")) == 48 and one.get("service_prefix") == N1 + "-", text)
-    code, text = signup(N2, repo="https://github.com/example/shop", automerge=True)
+    code, text = signup(N2, repo="https://github.com/example/shop\nhttps://github.com/example/billing", automerge=True)
     two = json.loads(text) if code == 200 else {}
-    check("second client signs up with a repo", code == 200 and two.get("token") not in (None, one.get("token")), text)
+    check("second client signs up with two repos", code == 200 and two.get("token") not in (None, one.get("token")), text)
     code, text = signup(N3, webhook="https://hooks.example.test/abc")
     T3 = json.loads(text).get("token", "z") if code == 200 else "z"
     check("third client signs up with a webhook", code == 200, text)
@@ -96,7 +97,7 @@ try:
     code, text = api("/api/clients", token=ADMIN)
     listed = {c["name"]: c for c in json.loads(text)["clients"]} if code == 200 else {}
     check("the admin token lists the clients with repo and webhook, without tokens",
-          sorted(listed) == sorted([N1, N2, N3]) and listed[N2]["repo"].endswith("/example/shop") and listed[N3]["webhook"].endswith("/abc")
+          sorted(listed) == sorted([N1, N2, N3]) and listed[N2]["repo"] == "https://github.com/example/shop https://github.com/example/billing" and listed[N3]["webhook"].endswith("/abc")
           and listed[N2]["automerge"] == 1 and listed[N1]["automerge"] == 0
           and T1 not in text and T2 not in text and "secret" not in text, text)
 
@@ -105,15 +106,17 @@ try:
     srv = start()
     check("after a server restart the client's token still works", api("/api/schema", token=T1)[0] == 200)
 
-    api("/api/ingest", events(N2 + "-api", 10, "cache node {i} unreachable"), T2)
+    api("/api/ingest", events(N2 + "-shop-web", 10, "cache node {i} unreachable"), T2)
+    api("/api/ingest", events(N2 + "-billing", 10, "invoice {i} rejected by ledger"), T2)
+    api("/api/ingest", events(N2 + "-other", 10, "queue {i} stuck"), T2)
     api("/api/ingest", events(N1 + "-api", 25, "GET /missing/{i} not found", "INFO", 404), T1)
     api("/api/ingest", events(N1 + "-quiet", 30, "heartbeat {i}", "INFO", 200, ago_ms=15 * 60_000), T1)
     for _ in range(100):  # until all rows are visible
         code, text = api("/api/query", {"sql": f"SELECT count() FROM logs WHERE $__timeFilter(ts) AND (startsWith(service, '{N1}-') OR startsWith(service, '{N2}-'))", **RANGE}, ADMIN)
-        if code == 200 and json.loads(text)["rows"][0][0] == 75:
+        if code == 200 and json.loads(text)["rows"][0][0] == 95:
             break
         time.sleep(0.1)
-    check("all 75 test events are stored", code == 200 and json.loads(text)["rows"][0][0] == 75, text)
+    check("all 95 test events are stored", code == 200 and json.loads(text)["rows"][0][0] == 95, text)
 
     by_service = {"sql": "| stats count by service", **RANGE}
     code, text = api("/api/query", by_service, ADMIN, {"x-fastlogs-scope": N1 + "-"})
@@ -131,18 +134,23 @@ try:
     check("client without a repo: its error is reported, no agent", any("db timeout" in x["pattern"] and x["status"] == "reported" for x in s1), pats(s1))
     check("a burst of 404s becomes an incident", any("missing" in x["pattern"] for x in s1), pats(s1))
     check("a service that went quiet becomes an incident", any(x["service"] == N1 + "-quiet" and "no log lines" in x["pattern"] for x in s1), pats(s1))
-    check("no incident for the services that are still logging", len(s1) == 3 and len(s2) == 1, f"{pats(s1)} {pats(s2)}")
+    check("no incident for the services that are still logging", len(s1) == 3 and len(s2) == 3, f"{pats(s1)} {pats(s2)}")
     gitlog = open(f"{TMP}/git.log").read() if os.path.exists(f"{TMP}/git.log") else ""
-    repo2 = f"{TMP}/inc/{N2}/repo"
-    check("client with a repo: it was cloned into the client's own folder", f"['clone', '-q', '--', 'https://github.com/example/shop', '{repo2}']" in gitlog, gitlog)
-    check("the agent ran in that clone and a pull request was opened", os.path.exists(f"{repo2}/ran.txt") and len(s2) == 1 and s2[0]["status"].startswith("pr opened") and "cache node" in s2[0]["pattern"],
-          [x["status"] for x in s2])
+    repo2, repo2b = f"{TMP}/inc/{N2}/repo-example-shop", f"{TMP}/inc/{N2}/repo-example-billing"
+    check("client with repos: each was cloned into the client's own folder", f"['clone', '-q', '--', 'https://github.com/example/shop', '{repo2}']" in gitlog
+          and f"['clone', '-q', '--', 'https://github.com/example/billing', '{repo2b}']" in gitlog, gitlog)
+    of = lambda word: next((x for x in s2 if word in x["pattern"]), {"status": "missing"})
+    ran = lambda d: open(f"{d}/ran.txt").read() if os.path.exists(f"{d}/ran.txt") else ""
+    check("an error in service <name>-shop-web is fixed in the shop repo, one in <name>-billing in the billing repo",
+          ran(repo2) == "x" and ran(repo2b) == "x" and of("cache node")["status"].startswith("pr opened") and of("invoice")["status"].startswith("pr opened"), [x["status"] for x in s2])
+    check("an error in a service that matches no repo is reported, no agent", of("queue")["status"] == "reported", of("queue"))
+    s2 = [of("cache node")]
     ghlog = open(f"{TMP}/gh.log").read() if os.path.exists(f"{TMP}/gh.log") else ""
     check("the client chose auto-merge: GitHub is asked to merge once checks pass", s2 and s2[0]["status"] == "pr opened, merges when checks pass"
           and "['pr', 'merge', 'https://example.test/pull/7', '--auto', '--merge']" in ghlog, ghlog)
     check("the clone is brought up to date before the agent runs", "['pull', '-q', '--ff-only']" in gitlog, gitlog)
     check("the agent ran nowhere else", not os.path.exists("ran.txt") and not os.path.exists(f"{TMP}/inc/{N1}/ran.txt"))
-    check("each client's incidents hold only its own errors", not any("cache node" in x["pattern"] for x in s1) and not any("db timeout" in x["pattern"] or "missing" in x["pattern"] for x in s2))
+    check("each client's incidents hold only its own errors", not any("cache node" in x["pattern"] for x in s1) and not any("db timeout" in x["pattern"] or "missing" in x["pattern"] for x in state(N2)))
 
     check("the admin token cannot be rotated", api("/api/rotate", {}, ADMIN)[0] == 400)
     code, text = api("/api/rotate", {}, T1)
@@ -151,6 +159,9 @@ try:
     check("the old token stops working, the new one works", api("/api/schema", token=T1)[0] == 401 and api("/api/schema", token=new)[0] == 200)
     code, text = api("/api/query", by_service, new)
     check("the new token is limited to the same client", code == 200 and N1 in text and N2 not in text, text)
+    code, text = api("/api/repos", {"repo": "https://github.com/example/one, https://github.com/example/two"}, new)
+    check("a client replaces its list of repos", code == 200 and json.loads(api("/api/clients", token=ADMIN)[1])["clients"][0]["repo"] == "https://github.com/example/one https://github.com/example/two", text)
+    check("a bad address in that list is refused, and so is the admin token", api("/api/repos", {"repo": "https://github.com/example/one ../x"}, new)[0] == 400 and api("/api/repos", {"repo": ""}, ADMIN)[0] == 400)
     check("a client cannot remove a client", api(f"/api/clients/{N3}", token=T2, method="DELETE")[0] == 403)
     code, text = api(f"/api/clients/{N3}", token=ADMIN, method="DELETE")
     check("the admin removes a client and its token stops working", code == 200 and json.loads(text)["deleted"] is True and api("/api/schema", token=T3)[0] == 401, text)

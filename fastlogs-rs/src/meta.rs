@@ -326,6 +326,11 @@ impl Meta {
         Ok(self.with(|db| db.execute("UPDATE clients SET secret = ? WHERE name = ?", params![secret, name]))? > 0)
     }
 
+    /// Replace a client's repositories (addresses separated by spaces). False if there is no such client.
+    pub fn set_client_repos(&self, name: &str, repos: &str) -> Res<bool> {
+        Ok(self.with(|db| db.execute("UPDATE clients SET repo = ? WHERE name = ?", params![repos, name]))? > 0)
+    }
+
     /// Remove a client (its logs stay). False if there is no such client.
     pub fn delete_client(&self, name: &str) -> Res<bool> {
         Ok(self.with(|db| db.execute("DELETE FROM clients WHERE name = ?", params![name]))? > 0)

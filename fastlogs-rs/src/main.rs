@@ -277,7 +277,6 @@ async fn api_signup(State(a): St, Json(b): Json<Value>) -> Response {
     use regex::Regex;
     use std::sync::LazyLock;
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9]{2,29}$").unwrap());
-    static REPO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$").unwrap());
     static HOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[!-~]{4,500}$").unwrap());
     let bad = |code: StatusCode, m: &str| (code, Json(json!({"error": m}))).into_response();
     if a.signup_code.is_empty() {
@@ -287,13 +286,13 @@ async fn api_signup(State(a): St, Json(b): Json<Value>) -> Response {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await; // slows guessing of the code
         return bad(StatusCode::FORBIDDEN, "wrong sign-up code");
     }
-    let (name, repo, webhook) = (s(&b, "name"), s(&b, "repo"), s(&b, "webhook"));
+    let (name, webhook) = (s(&b, "name"), s(&b, "webhook"));
     if !NAME.is_match(name) {
         return bad(StatusCode::BAD_REQUEST, "name: 3 to 30 lowercase letters and digits, starting with a letter");
     }
-    if !repo.is_empty() && !REPO.is_match(repo) {
-        return bad(StatusCode::BAD_REQUEST, "repo: a GitHub address like https://github.com/owner/name, or leave it out");
-    }
+    let Some(repo) = repos(&b["repo"]) else {
+        return bad(StatusCode::BAD_REQUEST, REPO_HELP);
+    };
     if !webhook.is_empty() && !HOOK.is_match(webhook) {
         return bad(StatusCode::BAD_REQUEST, "webhook: an https:// address, or leave it out");
     }
@@ -306,7 +305,7 @@ async fn api_signup(State(a): St, Json(b): Json<Value>) -> Response {
     if tokens.iter().any(|t| t.0 == name || (!t.2.is_empty() && (t.2.starts_with(&prefix) || prefix.starts_with(&t.2)))) {
         return bad(StatusCode::CONFLICT, "that name is taken");
     }
-    if let Err(e) = a.meta.add_client(name, &hash(&secret), &prefix, repo, webhook, b["automerge"].as_bool().unwrap_or(false)) {
+    if let Err(e) = a.meta.add_client(name, &hash(&secret), &prefix, &repo, webhook, b["automerge"].as_bool().unwrap_or(false)) {
         return bad(StatusCode::INTERNAL_SERVER_ERROR, &e.0);
     }
     tokens.push((name.to_string(), hash(&secret), prefix.clone()));
@@ -318,6 +317,29 @@ async fn api_signup(State(a): St, Json(b): Json<Value>) -> Response {
 /// The signed-up clients, without their tokens. Full-access tokens only (the auth layer refuses scoped ones).
 async fn api_clients(State(a): St) -> R {
     Ok(Json(json!({"clients": a.meta.list_clients()?})))
+}
+
+const REPO_HELP: &str = "repo: up to 20 GitHub addresses like https://github.com/owner/name, separated by spaces or new lines, or leave it out";
+
+/// A client's repositories as one string, addresses separated by single spaces. None if any is not a GitHub repo address.
+fn repos(v: &Value) -> Option<String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static REPO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$").unwrap());
+    let list: Vec<&str> = v.as_str().unwrap_or("").split(|c: char| c.is_whitespace() || c == ',').filter(|r| !r.is_empty()).collect();
+    (list.len() <= 20 && list.iter().all(|r| REPO.is_match(r))).then(|| list.join(" "))
+}
+
+/// A signed-up client replaces its list of repositories: {repo: "address address ..."}.
+async fn api_repos(State(a): St, Extension(who): Extension<Who>, Json(b): Json<Value>) -> R {
+    let Some(repo) = repos(&b["repo"]) else {
+        return engine::err(REPO_HELP);
+    };
+    if !a.meta.set_client_repos(&who.0, &repo)? {
+        return engine::err("only a client made by sign-up has repositories, set with its own token");
+    }
+    let _ = a.meta.audit(&who.0, "ui", "set_repos", &repo, None, 0.0, true);
+    Ok(Json(json!({"name": who.0, "repo": repo})))
 }
 
 /// A signed-up client swaps its token for a new one; the old one stops working at once.
@@ -428,6 +450,7 @@ async fn main() {
         .route("/api/clients", get(api_clients))
         .route("/api/clients/{name}", axum::routing::delete(api_client_delete))
         .route("/api/rotate", post(api_rotate))
+        .route("/api/repos", post(api_repos))
         .route("/mcp", post(mcp::handle))
         .route("/api/ask", post(api_ask))
         .route("/api/query", post(api_query))

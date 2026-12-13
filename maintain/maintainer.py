@@ -29,7 +29,9 @@ MAINTAIN_CLIENTS               JSON file with a list of clients, each {"name", "
                                the server keeps other clients' logs out; without it FASTLOGS_TOKEN is used
                                MAINTAIN_CLIENTS=server: serve the clients that signed up on the fastlog server
                                (GET /api/clients, needs a full-access FASTLOGS_TOKEN), read again every round.
-                               A client's repo is cloned to MAINTAIN_DIR/<name>/repo; without a repo it only gets alerts.
+                               A client's repos are cloned to MAINTAIN_DIR/<name>/repo-<owner>-<repo>; without a repo it
+                               only gets alerts. With several repos, an error in service <name>-<repo>... is fixed in
+                               that repo (longest match, letter case ignored); a service matching none only gets alerts
                                Their webhooks are only called at public addresses, and redirects are not followed.
                                A client that chose "automerge" at sign-up gets `gh pr merge --auto` on each pull request:
                                GitHub then merges it once the repository's required checks pass
@@ -227,19 +229,34 @@ def clients():
         return CLIENTS
     out = []
     for c in api({}, "/api/clients")["clients"]:
-        # With a GitHub App, a repo counts only if its owner installed the app on it: naming someone else's repo gets nothing.
-        repo = os.path.join(DIR, c["name"], "repo") if c["repo"] and (app_token(c["repo"]) or not APP_ID) else ""
-        if repo and not os.path.isdir(repo):
-            os.makedirs(os.path.dirname(repo), exist_ok=True)
-            # the address was checked by the server at sign-up; no shell, and `--` so it cannot be read as an option
-            rc, msg = sh(GIT + ["clone", "-q", "--", c["repo"], repo], os.path.dirname(repo), app_token(c["repo"]))
-            if rc:
-                print(f"client {c['name']}: cannot clone {c['repo']}: {msg[-200:]}", flush=True)
-                repo = ""
+        repos = []  # (start of the service names it serves, checkout, address)
+        for url in c["repo"].split():
+            # With a GitHub App, a repo counts only if its owner installed the app on it: naming someone else's repo gets nothing.
+            if APP_ID and not app_token(url):
+                continue
+            owner, name = url.removesuffix(".git").split("/")[-2:]
+            repo = os.path.join(DIR, c["name"], f"repo-{owner}-{name}")  # one path component: owner and name hold no slash
+            if not os.path.isdir(repo):
+                os.makedirs(os.path.dirname(repo), exist_ok=True)
+                # the address was checked by the server at sign-up; no shell, and `--` so it cannot be read as an option
+                rc, msg = sh(GIT + ["clone", "-q", "--", url, repo], os.path.dirname(repo), app_token(url))
+                if rc:
+                    print(f"client {c['name']}: cannot clone {url}: {msg[-200:]}", flush=True)
+                    continue
+            repos.append(((c["prefix"] + name).lower(), repo, url))
         # ponytail: without a usable repo the client gets alerts only; the agent never runs outside a client's own checkout
-        out.append({"name": c["name"], "service": "", "scope": c["prefix"], "repo": repo, "webhook": c["webhook"], "pr": bool(repo), "agent": bool(repo),
-                    "url": c["repo"] if repo else "", "untrusted": True, "automerge": bool(c.get("automerge"))})
+        out.append({"name": c["name"], "service": "", "scope": c["prefix"], "repos": repos, "webhook": c["webhook"], "pr": True,
+                    "untrusted": True, "automerge": bool(c.get("automerge"))})
     return out
+
+
+def pick(c, service):
+    """(checkout, address) of the repository that holds this service's code; ("", "") = none, alerts only."""
+    if "repos" not in c:
+        return c.get("repo", "."), ""
+    # ponytail: by name. A client whose service names do not start with <name>-<repo> needs a stored service -> repo table.
+    hits = [r for r in c["repos"] if service.lower().startswith(r[0])] or (c["repos"] if len(c["repos"]) == 1 else [])
+    return max(hits, key=lambda r: len(r[0]))[1:] if hits else ("", "")
 
 
 def silent(c, d, state):
@@ -259,8 +276,7 @@ def silent(c, d, state):
 
 
 def run_once(c):
-    d, repo, pr = os.path.join(DIR, c.get("name", "")), c.get("repo", "."), c.get("pr", False)
-    agent = AGENT if c.get("agent", True) else ""
+    d = os.path.join(DIR, c.get("name", ""))
     os.makedirs(d, exist_ok=True)
     spath = os.path.join(d, "state.json")
     state = json.load(open(spath)) if os.path.exists(spath) else {}
@@ -281,6 +297,8 @@ def run_once(c):
         if sum(s["at"] > time.time() - 3600 for s in state.values()) >= MAX_PER_HOUR:
             print(f"hourly limit of {MAX_PER_HOUR} reached, leaving the rest for later", flush=True)
             break
+        repo, url = pick(c, p.get("service", ""))
+        agent, pr = AGENT if repo else "", bool(c.get("pr", False) and repo)
         ctx = api(c, "/api/context", {"at": p.get("last_seen"), "service": p.get("service", ""), "before_s": 30, "after_s": 5, "limit": 100})
         path = os.path.abspath(os.path.join(d, f"incident-{iid}.md"))
         with open(path, "w") as f:
@@ -295,8 +313,8 @@ def run_once(c):
             continue
         try:
             start = sh(GIT + ["rev-parse", "--abbrev-ref", "HEAD"], repo)[1] if pr else ""
-            if c.get("url"):  # a clone of ours: fix today's code, not the code of the day it was cloned
-                sh(GIT + ["pull", "-q", "--ff-only"], repo, app_token(c["url"]))
+            if url:  # a clone of ours: fix today's code, not the code of the day it was cloned
+                sh(GIT + ["pull", "-q", "--ff-only"], repo, app_token(url))
             # no shell: log text never reaches a command line, only the file path does.
             # The agent reads logs written by the outside world, so it does not get our fastlog token or the app key's path.
             # ponytail: it still runs as this user on this machine; a container per run is the real wall.
@@ -309,7 +327,7 @@ def run_once(c):
             s["status"], s["solution"] = "agent ok" if a.returncode == 0 else f"agent exit {a.returncode}", a.stdout.strip()[-3000:]
             if pr:
                 if a.returncode == 0:
-                    s["status"], s["pr"] = open_pr(iid, p, repo, app_token(c.get("url", "")), c.get("automerge", False))
+                    s["status"], s["pr"] = open_pr(iid, p, repo, app_token(url), c.get("automerge", False))
                 # ponytail: back to the starting branch so the next fix does not build on this one;
                 # uncommitted leftovers from an agent are not cleaned up and would block this checkout.
                 sh(GIT + ["checkout", "-q", start], repo)

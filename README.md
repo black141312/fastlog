@@ -923,6 +923,14 @@ And a service that logged at least 20 lines in 10 minutes and then nothing for 1
 the logs for an agent to fix from. A webhook at `hooks.slack.com` gets the message as Slack's
 `text`; any other address gets the full JSON.
 
+**Several repositories.** A client may give up to 20 repositories at sign-up (one address per
+line) and replace the list later with `POST /api/repos {"repo": "address address"}` and its own
+token. Each is cloned to `MAINTAIN_DIR/<name>/repo-<owner>-<repo>`. Which one an error is fixed in
+goes by name: an error in service `<name>-<repo>...` is fixed in that repo (the longest match wins,
+letter case ignored), so `acme-checkout-worker` goes to the repository `checkout`. A client with
+one repo needs no naming: every service goes there. With several, a service that matches none gets
+alerts only. There is no stored service-to-repo table yet.
+
 **Tokens.** The server keeps only the SHA-256 of each token, in memory and in its SQLite file, so
 reading that file gives nobody access. A client swaps its token with `POST /api/rotate` (sent with
 the token itself; the old one stops at once). A full-access token removes a client with
@@ -949,7 +957,7 @@ it cannot be pointed at the maintainer's own machine or network. The agent proce
 the maintainer's fastlog token or the app key's path in its environment.
 
 `python maintain/app_check.py` covers the GitHub App, alert formats and webhook rule against a
-stand-in GitHub API on 127.0.0.1 (17 checks passed): both API calls carry a claim signed with the
+stand-in GitHub API on 127.0.0.1 (18 checks passed): both API calls carry a claim signed with the
 app's key that names the app and expires within ten minutes; the token is asked for one repository
 and reused; a repo without the app, or a missing key file, gives no token; the token reaches git
 only through the environment; Slack, PagerDuty and plain bodies; local and private addresses are
@@ -961,7 +969,9 @@ certificate). ClickHouse is installed from its own packages. The units pass
 `systemd-analyze verify`; none of this has been run on a real server.
 
 `python maintain/signup_check.py` covers sign-up with a fake git, gh and agent (one run, fresh
-ClickHouse, 41 checks passed): the server's file holds hashes, not tokens; a rotated token works
+ClickHouse, 45 checks passed): a client with two repos had each error fixed in the repo its
+service name points to, and an error in a service matching neither only reported; a client
+replaces its repo list; the server's file holds hashes, not tokens; a rotated token works
 and the old one does not, also after a restart; a removed client's token stops working; a client
 that chose auto-merge has GitHub asked to merge when checks pass; the clone is pulled before the
 agent runs; and as before: refused sign-ups (wrong code, bad name, a repo that is not a GitHub
