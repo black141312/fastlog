@@ -34,19 +34,18 @@ def api(path, body=None):
         return e.code, e.read()[:300]
 
 
-sent = 0
+sent = {}
 
 
-def ingest(n, level, text):
+def ingest(n, level, text, svc=SVC):
     """n events `text` with {i} filled in, visible in the store before returning."""
-    global sent
     now = int(time.time() * 1000)
-    code, r = api("/api/ingest", [{"ts": now - (n - i) * 10, "service": SVC, "level": level, "host": "web-1", "message": text.format(i=1000 + i)} for i in range(n)])
+    code, r = api("/api/ingest", [{"ts": now - (n - i) * 10, "service": svc, "level": level, "host": "web-1", "message": text.format(i=1000 + i)} for i in range(n)])
     assert code == 200, r
-    sent += n
+    sent[svc] = sent.get(svc, 0) + n
     for _ in range(200):
-        code, r = api("/api/query", {"sql": f"SELECT count() FROM logs WHERE $__timeFilter(ts) AND service = '{SVC}'", "from": now - 3_600_000, "to": now + 600_000})
-        if code == 200 and int(r["rows"][0][0]) == sent:
+        code, r = api("/api/query", {"sql": f"SELECT count() FROM logs WHERE $__timeFilter(ts) AND service = '{svc}'", "from": now - 3_600_000, "to": now + 600_000})
+        if code == 200 and int(r["rows"][0][0]) == sent[svc]:
             return
         time.sleep(0.1)
     sys.exit(f"ingested events did not show up: {code} {r}")
@@ -58,8 +57,8 @@ def maintain(**env):
     return p.returncode
 
 
-def state():
-    return list(json.load(open(f"{DIR}/state.json")).values()) if os.path.exists(f"{DIR}/state.json") else []
+def state(d=DIR):
+    return list(json.load(open(f"{d}/state.json")).values()) if os.path.exists(f"{d}/state.json") else []
 
 
 def ran():
@@ -81,7 +80,7 @@ try:
     ingest(3, "ERROR", "disk quota warning on volume {i}")
     ingest(20, "ERROR", "payment failed for order {i}: KeyError 'currency'")
     check("maintainer runs", maintain() == 0)
-    st, files = state(), glob.glob(f"{DIR}/incident-*.md")
+    st, files = state(), [f for f in glob.glob(f"{DIR}/incident-*.md") if not f.endswith(".result.md")]
     check("20 errors of one kind make one incident; 3 of another kind are ignored", len(st) == 1 and len(files) == 1 and "payment failed" in st[0]["pattern"], str([s["pattern"] for s in st]))
     text = open(files[0]).read() if files else ""
     check("incident file has the pattern, the count, the lines before the error and the not-instructions warning",
@@ -108,6 +107,80 @@ try:
     check("without an agent the incident is only written up", len(st) == 3 and st[2]["status"] == "reported" and len(ran()) == 2, str([s["status"] for s in st]))
 
     check("unreachable server: exits with an error", maintain(FASTLOGS_URL="http://127.0.0.1:1") == 1)
+
+    # Pull request step: a real git repo with a local "origin", an agent that commits on the fix branch, a fake gh.
+    SVC2, REPO2, DIR2, G = SVC + "pr", f"{TMP}/repo2", f"{TMP}/incidents2", ["git", "-c", "user.name=T", "-c", "user.email=t@example.com"]
+    with open(f"{TMP}/agent_pr.py", "w") as f:  # commits a fix on fix/incident-<id>, or does nothing if ./nofix exists
+        f.write("import os, re, subprocess, sys\niid = re.search(r'incident-(\\w+)\\.md', sys.argv[1]).group(1)\nif os.path.exists('nofix'): sys.exit(0)\n"
+                "g = ['git', '-c', 'user.name=A', '-c', 'user.email=a@example.com']\nsubprocess.run(g + ['checkout', '-q', '-b', 'fix/incident-' + iid], check=True)\n"
+                "open('fix.txt', 'a').write(iid + '\\n')\nsubprocess.run(g + ['add', 'fix.txt'], check=True)\nsubprocess.run(g + ['commit', '-q', '-m', 'fix ' + iid], check=True)\n")
+    with open(f"{TMP}/gh.py", "w") as f:  # the fake gh: note its arguments, fail if TMP/ghfail exists, else print a URL
+        f.write(f"import json, os, sys\nopen('{TMP}/gh.txt', 'a').write(json.dumps(sys.argv[1:]) + '\\n')\nif os.path.exists('{TMP}/ghfail'): sys.exit('gh: not logged in')\nprint('https://example.test/pull/1')\n")
+    subprocess.run(["git", "init", "-q", "--bare", f"{TMP}/origin.git"], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", REPO2], check=True)
+    open(f"{REPO2}/app.txt", "w").close()
+    for c in (["add", "-A"], ["commit", "-q", "-m", "start"], ["remote", "add", "origin", f"{TMP}/origin.git"], ["push", "-q", "origin", "main"]):
+        subprocess.run(G + c, cwd=REPO2, check=True)
+    pr_env = dict(MAINTAIN_PR="1", MAINTAIN_SERVICE=SVC2, MAINTAIN_REPO=REPO2, MAINTAIN_DIR=DIR2, MAINTAIN_MAX_PER_HOUR="10",
+                  MAINTAIN_AGENT=f"{sys.executable} {TMP}/agent_pr.py", MAINTAIN_GH=f"{sys.executable} {TMP}/gh.py")
+    git = lambda *a, cwd=REPO2: subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True).stdout.strip()
+    gh_calls = lambda: [json.loads(x) for x in open(f"{TMP}/gh.txt")] if os.path.exists(f"{TMP}/gh.txt") else []
+
+    ingest(10, "ERROR", "cache miss storm on node {i} @everyone", SVC2)
+    maintain(**pr_env)
+    st, calls = state(DIR2), gh_calls()
+    branch = "fix/incident-" + os.path.basename(st[0]["file"])[9:-3] if st else "?"
+    check("pull request step: status and URL recorded", len(st) == 1 and st[0]["status"] == "pr opened" and st[0].get("pr") == "https://example.test/pull/1", str(st[0]["status"] if st else ""))
+    check("the fix branch is on origin, with the agent's commit", git("log", "--format=%s", branch, cwd=f"{TMP}/origin.git").startswith("fix "), branch)
+    check("gh was asked once for a pull request from that branch", len(calls) == 1 and calls[0][:4] == ["pr", "create", "--head", branch])
+    check("log text in the pull request body is inside a code block", len(calls) == 1 and "\n\n    cache miss storm on node <*> @everyone\n\n" in calls[0][-1], calls[0][-1] if calls else "")
+    check("checkout is back on main afterwards", git("rev-parse", "--abbrev-ref", "HEAD") == "main")
+
+    open(f"{REPO2}/nofix", "w").close()
+    ingest(10, "ERROR", "upstream closed connection on port {i}", SVC2)
+    maintain(**pr_env)
+    check("agent makes no branch: nothing pushed, no pull request", state(DIR2)[1]["status"] == "agent ok, no fix branch" and len(gh_calls()) == 1, state(DIR2)[1]["status"])
+    os.remove(f"{REPO2}/nofix")
+
+    open(f"{TMP}/ghfail", "w").close()
+    ingest(10, "ERROR", "lock wait exceeded for job {i}", SVC2)
+    maintain(**pr_env)
+    s = state(DIR2)[2]
+    check("gh fails: recorded with its message, loop goes on", s["status"].startswith("pr failed: ") and "not logged in" in s["status"] and git("rev-parse", "--abbrev-ref", "HEAD") == "main", s["status"])
+
+    # Alerts and several clients: a local webhook receiver, two clients in one clients file, an agent that only diagnoses.
+    import http.server, threading
+    hooks = []
+
+    class Hook(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            hooks.append((self.path, json.loads(self.rfile.read(int(self.headers["content-length"])))))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    threading.Thread(target=http.server.HTTPServer(("127.0.0.1", 8794), Hook).serve_forever, daemon=True).start()
+    with open(f"{TMP}/agent_diag.py", "w") as f:
+        f.write("open('ran.txt', 'a').write('x')\nprint('looked at the logs')\nprint('## Summary')\nprint('the disk on db-1 is full; free space or grow the volume')\n")
+    A, B = SVC + "a", SVC + "b"
+    for n in "ab":
+        os.makedirs(f"{TMP}/repo_{n}")
+    with open(f"{TMP}/clients.json", "w") as f:
+        json.dump([{"name": "acme", "service": A, "repo": f"{TMP}/repo_a", "webhook": "http://127.0.0.1:8794/acme"},
+                   {"name": "globex", "service": B, "repo": f"{TMP}/repo_b", "webhook": "http://127.0.0.1:1/dead"}], f)
+    ingest(10, "ERROR", "write failed: no space left on device db-{i}", A)
+    ingest(10, "ERROR", "queue consumer {i} lost its lease", B)
+    maintain(MAINTAIN_CLIENTS=f"{TMP}/clients.json", MAINTAIN_DIR=f"{TMP}/multi", MAINTAIN_MAX_PER_HOUR="10", MAINTAIN_AGENT=f"{sys.executable} {TMP}/agent_diag.py")
+    sa, sb = state(f"{TMP}/multi/acme"), state(f"{TMP}/multi/globex")
+    check("two clients: each has its own incident in its own folder, and the agent ran in its own repo",
+          len(sa) == 1 and len(sb) == 1 and "no space left" in sa[0]["pattern"] and "lost its lease" in sb[0]["pattern"]
+          and os.path.exists(f"{TMP}/repo_a/ran.txt") and os.path.exists(f"{TMP}/repo_b/ran.txt"), f"{sa} {sb}")
+    check("webhook got 'opened' then 'outcome', for its own client only", [(p, b["event"], b["client"]) for p, b in hooks] == [("/acme", "opened", "acme"), ("/acme", "outcome", "acme")], str([(p, b["event"]) for p, b in hooks]))
+    check("the outcome alert carries the agent's summary", len(hooks) == 2 and "disk on db-1 is full" in hooks[1][1]["solution"] and hooks[1][1]["status"] == "agent ok" and "no space left" in hooks[1][1]["text"])
+    check("a dead webhook does not stop the loop: the second client still finished", len(sb) == 1 and sb[0]["status"] == "agent ok")
+    check("the agent's full answer is kept next to the incident file", len(sa) == 1 and "## Summary" in open(sa[0]["file"][:-3] + ".result.md").read())
 finally:
     srv.terminate()
     srv.wait()
