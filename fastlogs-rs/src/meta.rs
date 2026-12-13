@@ -39,7 +39,7 @@ const SCHEMA: &str = "
         action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', rows INTEGER, ms REAL, ok INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS clients (
         name TEXT PRIMARY KEY, secret TEXT NOT NULL, prefix TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '',
-        webhook TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+        webhook TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, automerge INTEGER NOT NULL DEFAULT 0);
 ";
 
 fn now() -> String {
@@ -314,19 +314,29 @@ impl Meta {
     }
 
     // ------------------------------------------------------------ signed-up clients
-    // ponytail: the secret is stored as it is, like FASTLOGS_TOKENS in the environment. Store a hash of it
-    // (and compare hashes in the auth layer) before this file lives on a machine other people can read.
-    pub fn add_client(&self, name: &str, secret: &str, prefix: &str, repo: &str, webhook: &str) -> Res<()> {
-        self.with(|db| db.execute("INSERT INTO clients (name, secret, prefix, repo, webhook, created_at) VALUES (?,?,?,?,?,?)", params![name, secret, prefix, repo, webhook, now()]))?;
+    // `secret` is the SHA-256 of the token, never the token: reading this file does not give anyone access.
+    // ponytail: unsalted, which is enough for 192 random bits; a token a person chose would need a slow salted hash.
+    pub fn add_client(&self, name: &str, secret: &str, prefix: &str, repo: &str, webhook: &str, automerge: bool) -> Res<()> {
+        self.with(|db| db.execute("INSERT INTO clients (name, secret, prefix, repo, webhook, created_at, automerge) VALUES (?,?,?,?,?,?,?)", params![name, secret, prefix, repo, webhook, now(), automerge as i64]))?;
         Ok(())
+    }
+
+    /// Replace a client's token hash. False if there is no such client.
+    pub fn set_client_secret(&self, name: &str, secret: &str) -> Res<bool> {
+        Ok(self.with(|db| db.execute("UPDATE clients SET secret = ? WHERE name = ?", params![secret, name]))? > 0)
+    }
+
+    /// Remove a client (its logs stay). False if there is no such client.
+    pub fn delete_client(&self, name: &str) -> Res<bool> {
+        Ok(self.with(|db| db.execute("DELETE FROM clients WHERE name = ?", params![name]))? > 0)
     }
 
     /// Without the secrets.
     pub fn list_clients(&self) -> Res<Vec<Map<String, Value>>> {
-        select(&self.db.lock().unwrap_or_else(|p| p.into_inner()), "SELECT name, prefix, repo, webhook, created_at FROM clients ORDER BY created_at, name", &[])
+        select(&self.db.lock().unwrap_or_else(|p| p.into_inner()), "SELECT name, prefix, repo, webhook, automerge, created_at FROM clients ORDER BY created_at, name", &[])
     }
 
-    /// (name, secret, prefix) of every signed-up client, for the auth layer at startup.
+    /// (name, token hash, prefix) of every signed-up client, for the auth layer at startup.
     pub fn client_tokens(&self) -> Res<Vec<(String, String, String)>> {
         self.with(|db| {
             let mut st = db.prepare("SELECT name, secret, prefix FROM clients")?;

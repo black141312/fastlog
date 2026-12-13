@@ -5,7 +5,7 @@ including a burst of 404s and a service that went quiet. Fake git, gh and agent:
     cargo build --release --manifest-path fastlogs-rs/Cargo.toml
     python maintain/signup_check.py     # from the repo root; needs FASTLOGS_CLICKHOUSE_URL
 """
-import json, os, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request
+import json, os, secrets, shutil, sqlite3, subprocess, sys, time, urllib.error, urllib.request
 
 PORT, TMP = 8788, "/tmp/fastlogs-signup"
 BASE, ADMIN, CODE = f"http://127.0.0.1:{PORT}", secrets.token_hex(16), secrets.token_hex(8)
@@ -15,7 +15,7 @@ shutil.rmtree(TMP, ignore_errors=True)
 os.makedirs(f"{TMP}/meta")
 for name, code in {"git.py": "import os, sys\nopen(os.path.join(os.path.dirname(__file__), 'git.log'), 'a').write(repr(sys.argv[1:]) + '\\n')\n"
                              "if sys.argv[1] == 'clone': os.makedirs(sys.argv[-1])\nprint('main')\n",
-                   "gh.py": "print('https://example.test/pull/7')\n",
+                   "gh.py": "import os, sys\nopen(os.path.join(os.path.dirname(__file__), 'gh.log'), 'a').write(repr(sys.argv[1:]) + '\\n')\nprint('https://example.test/pull/7')\n",
                    "agent.py": "open('ran.txt', 'a').write('x')\nprint('## Summary')\nprint('fixed')\n"}.items():
     with open(f"{TMP}/{name}", "w") as f:
         f.write(code)
@@ -34,11 +34,11 @@ def check(name, ok, detail=""):
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f"   {str(detail)[:400]}" if detail and not ok else ""), flush=True)
 
 
-def api(path, body=None, token=None, headers=None):
+def api(path, body=None, token=None, headers=None, method=None):
     """(HTTP status, response text)"""
     h = {"content-type": "application/json", **({"authorization": f"Bearer {token}"} if token else {}), **(headers or {})}
     try:
-        return 200, urllib.request.urlopen(urllib.request.Request(BASE + path, None if body is None else json.dumps(body).encode(), h), timeout=30).read().decode()
+        return 200, urllib.request.urlopen(urllib.request.Request(BASE + path, None if body is None else json.dumps(body).encode(), h, method=method), timeout=30).read().decode()
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()[:400]
 
@@ -78,10 +78,15 @@ try:
     code, text = signup(N1)
     one = json.loads(text) if code == 200 else {}
     check("sign-up returns a token and the client's service prefix", code == 200 and len(one.get("token", "")) == 48 and one.get("service_prefix") == N1 + "-", text)
-    code, text = signup(N2, repo="https://github.com/example/shop")
+    code, text = signup(N2, repo="https://github.com/example/shop", automerge=True)
     two = json.loads(text) if code == 200 else {}
     check("second client signs up with a repo", code == 200 and two.get("token") not in (None, one.get("token")), text)
-    check("third client signs up with a webhook", signup(N3, webhook="https://hooks.example.test/abc")[0] == 200)
+    code, text = signup(N3, webhook="https://hooks.example.test/abc")
+    T3 = json.loads(text).get("token", "z") if code == 200 else "z"
+    check("third client signs up with a webhook", code == 200, text)
+    stored = [r[0] for r in sqlite3.connect(f"{TMP}/meta/views.sqlite").execute("SELECT secret FROM clients")]
+    check("the server's file holds a hash of each token, not the token", len(stored) == 3 and all(len(x) == 64 for x in stored) and one.get("token") not in stored
+          and one.get("token", "x").encode() not in open(f"{TMP}/meta/views.sqlite", "rb").read(), stored)
     check("a taken name is refused", signup(N1)[0] == 409)
     T1, T2 = one.get("token", "x"), two.get("token", "y")
 
@@ -92,6 +97,7 @@ try:
     listed = {c["name"]: c for c in json.loads(text)["clients"]} if code == 200 else {}
     check("the admin token lists the clients with repo and webhook, without tokens",
           sorted(listed) == sorted([N1, N2, N3]) and listed[N2]["repo"].endswith("/example/shop") and listed[N3]["webhook"].endswith("/abc")
+          and listed[N2]["automerge"] == 1 and listed[N1]["automerge"] == 0
           and T1 not in text and T2 not in text and "secret" not in text, text)
 
     srv.terminate()
@@ -129,10 +135,30 @@ try:
     gitlog = open(f"{TMP}/git.log").read() if os.path.exists(f"{TMP}/git.log") else ""
     repo2 = f"{TMP}/inc/{N2}/repo"
     check("client with a repo: it was cloned into the client's own folder", f"['clone', '-q', '--', 'https://github.com/example/shop', '{repo2}']" in gitlog, gitlog)
-    check("the agent ran in that clone and a pull request was opened", os.path.exists(f"{repo2}/ran.txt") and len(s2) == 1 and s2[0]["status"] == "pr opened" and "cache node" in s2[0]["pattern"],
+    check("the agent ran in that clone and a pull request was opened", os.path.exists(f"{repo2}/ran.txt") and len(s2) == 1 and s2[0]["status"].startswith("pr opened") and "cache node" in s2[0]["pattern"],
           [x["status"] for x in s2])
+    ghlog = open(f"{TMP}/gh.log").read() if os.path.exists(f"{TMP}/gh.log") else ""
+    check("the client chose auto-merge: GitHub is asked to merge once checks pass", s2 and s2[0]["status"] == "pr opened, merges when checks pass"
+          and "['pr', 'merge', 'https://example.test/pull/7', '--auto', '--merge']" in ghlog, ghlog)
+    check("the clone is brought up to date before the agent runs", "['pull', '-q', '--ff-only']" in gitlog, gitlog)
     check("the agent ran nowhere else", not os.path.exists("ran.txt") and not os.path.exists(f"{TMP}/inc/{N1}/ran.txt"))
     check("each client's incidents hold only its own errors", not any("cache node" in x["pattern"] for x in s1) and not any("db timeout" in x["pattern"] or "missing" in x["pattern"] for x in s2))
+
+    check("the admin token cannot be rotated", api("/api/rotate", {}, ADMIN)[0] == 400)
+    code, text = api("/api/rotate", {}, T1)
+    new = json.loads(text).get("token", "") if code == 200 else ""
+    check("a client swaps its token for a new one", code == 200 and len(new) == 48 and new != T1, text)
+    check("the old token stops working, the new one works", api("/api/schema", token=T1)[0] == 401 and api("/api/schema", token=new)[0] == 200)
+    code, text = api("/api/query", by_service, new)
+    check("the new token is limited to the same client", code == 200 and N1 in text and N2 not in text, text)
+    check("a client cannot remove a client", api(f"/api/clients/{N3}", token=T2, method="DELETE")[0] == 403)
+    code, text = api(f"/api/clients/{N3}", token=ADMIN, method="DELETE")
+    check("the admin removes a client and its token stops working", code == 200 and json.loads(text)["deleted"] is True and api("/api/schema", token=T3)[0] == 401, text)
+    srv.terminate()
+    srv.wait()
+    srv = start()
+    check("after a restart: rotated token works, old and removed ones do not",
+          [api("/api/schema", token=x)[0] for x in (new, T1, T3)] == [200, 401, 401])
 finally:
     srv.terminate()
     srv.wait()

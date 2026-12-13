@@ -923,8 +923,48 @@ And a service that logged at least 20 lines in 10 minutes and then nothing for 1
 the logs for an agent to fix from. A webhook at `hooks.slack.com` gets the message as Slack's
 `text`; any other address gets the full JSON.
 
-`python maintain/signup_check.py` covers this with a fake git, gh and agent (one run, fresh
-ClickHouse, 31 checks passed): refused sign-ups (wrong code, bad name, a repo that is not a GitHub
+**Tokens.** The server keeps only the SHA-256 of each token, in memory and in its SQLite file, so
+reading that file gives nobody access. A client swaps its token with `POST /api/rotate` (sent with
+the token itself; the old one stops at once). A full-access token removes a client with
+`DELETE /api/clients/<name>`; the client's logs stay.
+
+**Repo access through a GitHub App.** With `MAINTAIN_GH_APP_ID` and `MAINTAIN_GH_APP_KEY` set, the
+maintainer acts as that app: for each signed-up client's repo it asks GitHub whether the app is
+installed there, and if so gets a one-hour token limited to that one repository, used to clone,
+pull, push and open the pull request. git gets the token through the environment of that one
+command, so it is never on a command line or in the clone's config. A client that names a repo
+where the app is not installed gets alerts only, which is also the ownership check: only someone
+who controls a repository can install an app on it. The app needs read and write on Contents and
+Pull requests. Without these two settings the machine's own git and `gh` login is used, as before.
+
+**Merging.** A client that ticks "merge automatically" at sign-up gets `gh pr merge --auto` on each
+pull request: GitHub merges it once the repository's required checks pass, and the client's own
+pipeline deploys it as it does any merge. If the repository does not allow auto-merge, the pull
+request stays open for a person. The default is off.
+
+**Alerts.** A webhook written `https://events.pagerduty.com/v2/enqueue?routing_key=<key>` opens a
+PagerDuty alert (Events API v2, one per incident, the outcome added to it). A signed-up client's
+webhook is only called if its host resolves to public addresses, and redirects are not followed, so
+it cannot be pointed at the maintainer's own machine or network. The agent process no longer gets
+the maintainer's fastlog token or the app key's path in its environment.
+
+`python maintain/app_check.py` covers the GitHub App, alert formats and webhook rule against a
+stand-in GitHub API on 127.0.0.1 (17 checks passed): both API calls carry a claim signed with the
+app's key that names the app and expires within ten minutes; the token is asked for one repository
+and reused; a repo without the app, or a missing key file, gives no token; the token reaches git
+only through the environment; Slack, PagerDuty and plain bodies; local and private addresses are
+refused for signed-up clients and still allowed for the operator's own webhook.
+
+**Hosting.** `deploy/` has what one Linux machine needs: two systemd units (server, maintainer),
+an example `/etc/fastlog.env`, and a Caddyfile that puts HTTPS in front (Caddy gets the
+certificate). ClickHouse is installed from its own packages. The units pass
+`systemd-analyze verify`; none of this has been run on a real server.
+
+`python maintain/signup_check.py` covers sign-up with a fake git, gh and agent (one run, fresh
+ClickHouse, 41 checks passed): the server's file holds hashes, not tokens; a rotated token works
+and the old one does not, also after a restart; a removed client's token stops working; a client
+that chose auto-merge has GitHub asked to merge when checks pass; the clone is pulled before the
+agent runs; and as before: refused sign-ups (wrong code, bad name, a repo that is not a GitHub
 address or looks like a command option, a webhook that is not https, a taken name) create nothing;
 a new token writes and reads only its own services and still works after a server restart; a
 client token cannot list clients or widen itself with the scope header; the maintainer cloned the
@@ -966,16 +1006,14 @@ one more run on the same bug fixed the cause again. One run each, so this shows 
 that the wording cures it. The restart on the fix was done by hand; changes an agent leaves
 uncommitted stay in the checkout.
 
-Not a hosted service yet: repos are cloned and pushed with the git and `gh` login of the machine the
-maintainer runs on, not through a GitHub App the client installs, and nobody checks that a client
-owns the repository it names; sign-up is guarded by one shared code, with no accounts, no email
-check, no way to rotate or revoke a token, and tokens stored unhashed in the server's SQLite file;
-the server itself speaks plain HTTP and needs a TLS proxy in front; the maintainer posts to
-whatever https address a client gave as webhook, internal ones included; agent runs are not
-sandboxed from each other; infra problems get a written recommendation, nothing is restarted or
-scaled; merging and deploying a fix is left to the client; the Slack message was never sent to a
-real Slack workspace, PagerDuty's format is not implemented, and alerts were only sent to a local
-receiver; a service that has always been quiet, or dies before its first 20 lines, raises no
+Not a hosted service yet: nothing here has run on a public server, against a real GitHub App, a
+real Slack workspace or PagerDuty (the app flow was checked against a stand-in API, the alert
+bodies by their shape, `gh pr merge --auto` with a fake `gh`); sign-up is guarded by one shared
+code, with no accounts and no email check; agent runs share one machine and one user, so a
+container per run is still needed before clients who do not trust each other are served; a
+webhook's host is looked up once for the check and again for the request; infra problems get a
+written recommendation, nothing is restarted or scaled; deploying a merged fix is the client's own
+pipeline; a service that has always been quiet, or dies before its first 20 lines, raises no
 silence alert; the agent has not been run on a real infra incident. Log lines are written
 by whoever can make the service log something, and the agent that reads them can change code: the
 incident file marks them as evidence and the pull request review is the control, but the agent
@@ -985,7 +1023,8 @@ repository.
 
 ## Files
 
-- `maintain/maintainer.py` — loop that turns new error kinds into incident files and agent runs; `maintain/check.py` — its end-to-end check; `maintain/signup_check.py` — sign-up to pull request, end to end
+- `maintain/maintainer.py` — loop that turns new error kinds into incident files and agent runs; `maintain/check.py` — its end-to-end check; `maintain/signup_check.py` — sign-up to pull request, end to end; `maintain/app_check.py` — GitHub App tokens, alert formats, webhook rule
+- `deploy/` — systemd units, example settings and Caddyfile for one Linux machine with HTTPS
 - `web/signup.html` — the sign-up page
 - `shipper/vector.yaml` — Vector config that ships log files to `/api/ingest`; `shipper/check.py` — its end-to-end check
 - `engine.py` — schema, macro expansion, guardrails, query builders, saved views (SQLite)

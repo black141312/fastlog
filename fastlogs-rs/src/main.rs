@@ -31,7 +31,7 @@ use std::time::Instant;
 struct App {
     eng: Engine,
     meta: meta::Meta,
-    tokens: std::sync::RwLock<Vec<(String, String, String)>>, // (name, secret, service prefix it is limited to or "")
+    tokens: std::sync::RwLock<Vec<(String, String, String)>>, // (name, SHA-256 of the secret, service prefix it is limited to or "")
     signup_code: String, // FASTLOGS_SIGNUP_CODE; "" = no sign-up
     web: String,
     base: String,          // public URL of this server, for chart links in MCP results
@@ -226,9 +226,9 @@ async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
     let on = !tokens.is_empty() || !a.signup_code.is_empty();
     if on && req.uri().path() != "/api/signup" && (req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/mcp")) {
         let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let given = given.strip_prefix("Bearer ").unwrap_or(given).trim();
+        let given = hash(given.strip_prefix("Bearer ").unwrap_or(given).trim());
         // every token is checked, so timing does not reveal which name matched
-        let found = tokens.iter().fold(None, |hit: Option<&(String, String, String)>, t| if same(&t.1, given) { hit.or(Some(t)) } else { hit });
+        let found = tokens.iter().fold(None, |hit: Option<&(String, String, String)>, t| if same(&t.1, &given) { hit.or(Some(t)) } else { hit });
         let Some((name, _, prefix)) = found else {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -256,6 +256,11 @@ async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
 
 fn prefix_ok(p: &str) -> bool {
     p.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// SHA-256 as hex. Tokens are only ever kept and compared in this form.
+fn hash(s: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, s.as_bytes()).as_ref().iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// 24 random bytes as hex.
@@ -301,10 +306,10 @@ async fn api_signup(State(a): St, Json(b): Json<Value>) -> Response {
     if tokens.iter().any(|t| t.0 == name || (!t.2.is_empty() && (t.2.starts_with(&prefix) || prefix.starts_with(&t.2)))) {
         return bad(StatusCode::CONFLICT, "that name is taken");
     }
-    if let Err(e) = a.meta.add_client(name, &secret, &prefix, repo, webhook) {
+    if let Err(e) = a.meta.add_client(name, &hash(&secret), &prefix, repo, webhook, b["automerge"].as_bool().unwrap_or(false)) {
         return bad(StatusCode::INTERNAL_SERVER_ERROR, &e.0);
     }
-    tokens.push((name.to_string(), secret.clone(), prefix.clone()));
+    tokens.push((name.to_string(), hash(&secret), prefix.clone()));
     let _ = a.meta.audit(name, "ui", "signup", "", None, 0.0, true);
     // the token is shown this once
     Json(json!({"name": name, "token": secret, "service_prefix": prefix, "url": a.base, "mcp": format!("{}/mcp", a.base)})).into_response()
@@ -313,6 +318,31 @@ async fn api_signup(State(a): St, Json(b): Json<Value>) -> Response {
 /// The signed-up clients, without their tokens. Full-access tokens only (the auth layer refuses scoped ones).
 async fn api_clients(State(a): St) -> R {
     Ok(Json(json!({"clients": a.meta.list_clients()?})))
+}
+
+/// A signed-up client swaps its token for a new one; the old one stops working at once.
+async fn api_rotate(State(a): St, Extension(who): Extension<Who>) -> R {
+    let secret = new_secret().map_err(|e| QueryError(format!("could not make a token: {e}")))?;
+    let mut tokens = a.tokens.write().unwrap_or_else(|p| p.into_inner());
+    if !a.meta.set_client_secret(&who.0, &hash(&secret))? {
+        return engine::err("only a token made by sign-up can be rotated, with that token itself");
+    }
+    for t in tokens.iter_mut().filter(|t| t.0 == who.0) {
+        t.1 = hash(&secret);
+    }
+    let _ = a.meta.audit(&who.0, "ui", "rotate_token", "", None, 0.0, true);
+    Ok(Json(json!({"name": who.0, "token": secret})))
+}
+
+/// Remove a client: its token stops working at once. Its logs stay. Full-access tokens only.
+async fn api_client_delete(State(a): St, Extension(who): Extension<Who>, Path(name): Path<String>) -> R {
+    let mut tokens = a.tokens.write().unwrap_or_else(|p| p.into_inner());
+    let deleted = a.meta.delete_client(&name)?;
+    if deleted {
+        tokens.retain(|t| t.0 != name); // sign-up refuses a name any other token has, so this is that client's only
+        let _ = a.meta.audit(&who.0, "ui", "delete_client", &name, None, 0.0, true);
+    }
+    Ok(Json(json!({"deleted": deleted})))
 }
 
 async fn signup_page(State(a): St) -> Response {
@@ -343,7 +373,7 @@ async fn main() {
     // name:secret, or name:secret:prefix to limit the token to services whose name starts with prefix
     let mut tokens: Vec<(String, String, String)> = env("FASTLOGS_TOKENS", "").split(',').filter_map(|p| p.split_once(':')).map(|(n, rest)| {
         let (secret, prefix) = rest.split_once(':').unwrap_or((rest, ""));
-        (n.to_string(), secret.to_string(), prefix.to_string())
+        (n.to_string(), hash(secret), prefix.to_string())
     }).collect();
     if let Some(bad) = tokens.iter().find(|t| !prefix_ok(&t.2)) {
         eprintln!("FASTLOGS_TOKENS: the service prefix of token `{}` may only contain letters, digits, `_`, `.` and `-`", bad.0);
@@ -351,7 +381,7 @@ async fn main() {
     }
     if let Ok(tok) = std::env::var("FASTLOGS_TOKEN") {
         if !tok.is_empty() {
-            tokens.push(("user".into(), tok, String::new()));
+            tokens.push(("user".into(), hash(&tok), String::new()));
         }
     }
     let meta = meta::Meta::open(&env("FASTLOGS_DATA", "data")).unwrap_or_else(|e| {
@@ -396,6 +426,8 @@ async fn main() {
         .route("/signup", get(signup_page))
         .route("/api/signup", post(api_signup))
         .route("/api/clients", get(api_clients))
+        .route("/api/clients/{name}", axum::routing::delete(api_client_delete))
+        .route("/api/rotate", post(api_rotate))
         .route("/mcp", post(mcp::handle))
         .route("/api/ask", post(api_ask))
         .route("/api/query", post(api_query))

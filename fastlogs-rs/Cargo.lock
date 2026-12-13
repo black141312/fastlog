@@ -217,6 +217,7 @@ dependencies = [
  "chrono",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde_json",
  "tokio",

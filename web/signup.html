@@ -9,6 +9,7 @@
   h1 { font-size: 1.6rem; margin-bottom: .2rem; }
   label { display: block; margin-top: 1rem; font-weight: 600; }
   small { font-weight: 400; color: #555; }
+  .tick input { width: auto; margin-right: .4rem; }
   input { width: 100%; box-sizing: border-box; padding: .55rem; font: inherit; border: 1px solid #bbb; border-radius: 6px; }
   button { margin-top: 1.2rem; padding: .6rem 1.2rem; font: inherit; font-weight: 600; border: 0; border-radius: 6px; background: #1a1a1a; color: #fff; cursor: pointer; }
   pre { background: #1a1a1a; color: #eee; padding: .8rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
@@ -28,8 +29,10 @@
     <input name="code" required type="password" autocomplete="off"></label>
   <label>GitHub repository <small>optional; where fixes are proposed</small>
     <input name="repo" type="url" placeholder="https://github.com/owner/name"></label>
-  <label>Alert webhook <small>optional; a Slack incoming-webhook address, or any https address that accepts JSON</small>
+  <label>Alert webhook <small>optional; a Slack incoming-webhook address, <code>https://events.pagerduty.com/v2/enqueue?routing_key=your-integration-key</code> for PagerDuty, or any public https address that accepts JSON</small>
     <input name="webhook" type="url" placeholder="https://hooks.slack.com/services/..."></label>
+  <label class="tick"><input name="automerge" type="checkbox"> Merge fixes automatically once my repository's required checks pass
+    <small>leave off to review each pull request yourself</small></label>
   <button>Create my token</button>
   <p id="error" role="alert"></p>
 </form>
@@ -46,6 +49,9 @@
   <h3>3. Ask about your logs from Claude Code</h3>
   <pre id="mcp"></pre>
   <p>Service names must start with <code id="prefix"></code>. Other names are refused.</p>
+  <h3>If the token leaks</h3>
+  <p>Swap it for a new one; the old one stops working at once:</p>
+  <pre id="rotate"></pre>
 </section>
 
 <script>
@@ -54,6 +60,7 @@ $("form").addEventListener("submit", async e => {
   e.preventDefault();
   $("error").textContent = "";
   const body = Object.fromEntries(new FormData(e.target));
+  body.automerge = e.target.automerge.checked;
   let r, d;
   try {
     r = await fetch("/api/signup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -73,6 +80,7 @@ $("form").addEventListener("submit", async e => {
   $("curl").textContent = `curl -X POST ${d.url}/api/ingest -H "Authorization: Bearer ${d.token}" -H "content-type: application/json" -d '[{"service":"${svc}","level":"INFO","message":"hello from ${d.name}"}]'`;
   $("vector").textContent = `FASTLOGS_URL=${d.url} FASTLOGS_TOKEN=${d.token} FASTLOGS_SERVICE=${svc} FASTLOGS_LOG_FILES='/var/log/myservice/*.log' vector --dangerously-allow-env-var-interpolation --config shipper/vector.yaml`;
   $("mcp").textContent = `claude mcp add --transport http fastlog ${d.mcp} --header "Authorization: Bearer ${d.token}"`;
+  $("rotate").textContent = `curl -X POST ${d.url}/api/rotate -H "Authorization: Bearer ${d.token}"`;
   $("form").hidden = true;
   $("done").hidden = false;
 });
