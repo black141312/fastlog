@@ -74,7 +74,9 @@ $("form").addEventListener("submit", async e => {
     return;
   }
   // textContent only: nothing typed into the form is ever inserted as HTML
-  const svc = d.service_prefix + "api";
+  // the example service is named after the first repository, so a fix for its errors lands there; "api" without one
+  const first = (body.repo || "").split(/[\s,]+/).filter(Boolean)[0] || "";
+  const svc = d.service_prefix + (first.replace(/\.git$/, "").split("/").pop().toLowerCase() || "api");
   $("token").textContent = d.token;
   $("prefix").textContent = d.service_prefix;
   $("curl").textContent = `curl -X POST ${d.url}/api/ingest -H "Authorization: Bearer ${d.token}" -H "content-type: application/json" -d '[{"service":"${svc}","level":"INFO","message":"hello from ${d.name}"}]'`;
