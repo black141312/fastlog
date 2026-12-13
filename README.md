@@ -148,6 +148,21 @@ Every query, search, question, ingest, alert change and MCP tool call is recorde
 through which door (UI or MCP), the query text, rows returned and duration. Audit tab in the UI.
 With tokens off (the default) everything still works and is logged as "anonymous".
 
+**One token per client (Rust server only).** A token written `name:secret:prefix`, for example
+`acme:<secret>:acme-`, is limited to services whose name starts with that prefix. It can only ingest
+events and AI spans for such services, and every read it makes is filtered inside ClickHouse
+(`additional_table_filters` on all six data tables, rollups included), so search, SPL, patterns,
+error diagnosis, context, timeseries, the AI endpoints and the MCP tools return its own rows only.
+Closed to such a token: raw SQL (SPL and the built-in endpoints still work), saved views, alerts,
+the audit log and table statistics, because those are shared by all clients. The Ask box only
+learns the token's own service names. A token without a prefix sees everything, as before.
+`python fastlogs-rs/scope_check.py` starts the server with an admin token and two client tokens and
+tries to cross the line through every endpoint: 61 checks passed (one run, fresh ClickHouse).
+Limits: the client is the service-name prefix, so one client's prefix must not be the start of
+another's (`acme-` and `acme-eu-` would overlap); a secret can no longer contain `:`; clients have
+no saved views or alerts of their own; the Python server ignores the prefix; the 835-check parity
+harness was not rerun after this change.
+
 **Ingest endpoint.** `POST /api/ingest` takes a JSON array of events (`message`, and optionally
 `ts`, `service`, `level`, `host`, `status`, `duration_ms`, `trace_id`), up to 10,000 per request:
 
@@ -831,8 +846,9 @@ written at once arrived in 3.8 s (about 52,000 events/s, one run, everything on 
 
 Limits: one sender and one file in the test; multi-line messages such as stack traces arrive as one
 event per line; the server rejects a whole batch for one invalid event, which the config avoids for
-the cases it knows (empty message, out-of-range numbers, unreadable timestamps); every token can
-read all logs, so senders are not separated from each other; log rotation, Docker and Kubernetes
+the cases it knows (empty message, out-of-range numbers, unreadable timestamps); senders are
+separated only when each gets a token with its own service prefix (see access tokens above), and
+then `FASTLOGS_SERVICE` must start with that prefix; log rotation, Docker and Kubernetes
 sources and other shippers (Fluent Bit, OpenTelemetry) were not tried.
 
 ## Self-maintaining services (`maintain/`)
@@ -919,7 +935,8 @@ one more run on the same bug fixed the cause again. One run each, so this shows 
 that the wording cures it. The restart on the fix was done by hand; changes an agent leaves
 uncommitted stay in the checkout.
 
-Not a hosted service yet: every fastlog token can read every client's logs; repos are local
+Not a hosted service yet: the maintainer still reads fastlog with one token for all clients (fastlog
+itself can now give each client its own token); repos are local
 checkouts, not connected through a GitHub App; agent runs are not sandboxed from each other; infra
 problems get a written recommendation, nothing is restarted or scaled; the webhook body is plain
 JSON, not the PagerDuty or Slack format, and alerts were only sent to a local receiver; the agent

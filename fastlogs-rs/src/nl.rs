@@ -490,18 +490,24 @@ pub async fn translate(http: &reqwest::Client, question: &str, services: &[Strin
 /// Known service and host names (cached 5 minutes) so questions can refer to them.
 pub async fn names(eng: &Engine) -> Res<(Vec<String>, Vec<String>)> {
     static CACHE: Mutex<Option<(Instant, Vec<String>, Vec<String>)>> = Mutex::new(None);
-    if let Some((_, s, h)) = CACHE.lock().unwrap().as_ref().filter(|c| c.0.elapsed() < Duration::from_secs(300)) {
-        return Ok((s.clone(), h.clone()));
+    // A scoped token gets only its own names, and they never enter the shared cache.
+    let filter = crate::engine::scope_filter();
+    if filter.is_empty() {
+        if let Some((_, s, h)) = CACHE.lock().unwrap().as_ref().filter(|c| c.0.elapsed() < Duration::from_secs(300)) {
+            return Ok((s.clone(), h.clone()));
+        }
     }
     let mut cols = Vec::new();
     for c in ["service", "host"] {
-        let sql = format!("SELECT DISTINCT {c} FROM logs_1h_dims WHERE hour > now() - INTERVAL 30 DAY ORDER BY {c} LIMIT 500");
+        let sql = format!("SELECT DISTINCT {c} FROM logs_1h_dims WHERE hour > now() - INTERVAL 30 DAY ORDER BY {c} LIMIT 500{}", if filter.is_empty() { String::new() } else { format!(" SETTINGS {filter}") });
         let r: Value = serde_json::from_str(&eng.raw(&sql, "JSONCompact").await.map_err(QueryError)?).map_err(|e| QueryError(e.to_string()))?;
         // ingested lines may have no host
         cols.push(r["data"].as_array().into_iter().flatten().filter_map(|x| x[0].as_str()).filter(|x| !x.trim().is_empty()).map(String::from).collect::<Vec<_>>());
     }
     let (hosts, services) = (cols.pop().unwrap(), cols.pop().unwrap());
-    *CACHE.lock().unwrap() = Some((Instant::now(), services.clone(), hosts.clone()));
+    if filter.is_empty() {
+        *CACHE.lock().unwrap() = Some((Instant::now(), services.clone(), hosts.clone()));
+    }
     Ok((services, hosts))
 }
 

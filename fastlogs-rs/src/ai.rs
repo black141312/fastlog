@@ -115,6 +115,10 @@ pub async fn ingest(eng: &Engine, spans: &Value) -> Res<Value> {
             _ => return err(format!("span {i}: attrs must be an object")),
         };
         let service = match text(&s["service"], 200) { v if v.is_empty() => "unknown".to_string(), v => v };
+        let scope = crate::engine::scope();
+        if !service.starts_with(&scope) {
+            return err(format!("span {i}: service `{service}` must start with `{scope}` for this token"));
+        }
         lines.push(json!({
             "ts": iso_ms(ms), "trace_id": trace_id, "span_id": span_id, "parent_span_id": text(&s["parent_span_id"], 200),
             "session_id": text(&s["session_id"], 200), "user_id": text(&s["user_id"], 200),

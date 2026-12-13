@@ -148,7 +148,7 @@ impl Engine {
         let r = self.query(
             &format!("SELECT service, toUnixTimestamp(minute) * 1000 AS m, sum(count) AS total, sum({e}) AS errors, \
                       sum(duration_sum) AS dur FROM logs_1m WHERE $__timeFilter(minute){svc} GROUP BY service, m ORDER BY service, m"),
-            &json!(f - span), &json!(t), 50000, 5.0, false,
+            &json!(f - span), &json!(t), 50000, 5.0, true,
         ).await?;
         let mut by_svc: Vec<(String, Vec<Minute>)> = Vec::new();
         for row in rows(&r) {
