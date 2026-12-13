@@ -10,7 +10,7 @@
   label { display: block; margin-top: 1rem; font-weight: 600; }
   small { font-weight: 400; color: #555; }
   .tick input { width: auto; margin-right: .4rem; }
-  input { width: 100%; box-sizing: border-box; padding: .55rem; font: inherit; border: 1px solid #bbb; border-radius: 6px; }
+  input, textarea { width: 100%; box-sizing: border-box; padding: .55rem; font: inherit; border: 1px solid #bbb; border-radius: 6px; }
   button { margin-top: 1.2rem; padding: .6rem 1.2rem; font: inherit; font-weight: 600; border: 0; border-radius: 6px; background: #1a1a1a; color: #fff; cursor: pointer; }
   pre { background: #1a1a1a; color: #eee; padding: .8rem; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
   #error { color: #b00020; margin-top: 1rem; }
@@ -27,8 +27,8 @@
     <input name="name" required pattern="[a-z][a-z0-9]{2,29}" autocomplete="off"></label>
   <label>Sign-up code <small>from the person who invited you</small>
     <input name="code" required type="password" autocomplete="off"></label>
-  <label>GitHub repository <small>optional; where fixes are proposed</small>
-    <input name="repo" type="url" placeholder="https://github.com/owner/name"></label>
+  <label>GitHub repositories <small>optional; where fixes are proposed. One address per line. With more than one, name each service <code>name-repo</code> (for example <code>acme-checkout</code> for the repository <code>checkout</code>) so its errors are fixed in the right one</small>
+    <textarea name="repo" rows="2" placeholder="https://github.com/owner/name"></textarea></label>
   <label>Alert webhook <small>optional; a Slack incoming-webhook address, <code>https://events.pagerduty.com/v2/enqueue?routing_key=your-integration-key</code> for PagerDuty, or any public https address that accepts JSON</small>
     <input name="webhook" type="url" placeholder="https://hooks.slack.com/services/..."></label>
   <label class="tick"><input name="automerge" type="checkbox"> Merge fixes automatically once my repository's required checks pass

@@ -75,6 +75,11 @@ try:
     out = json.loads(m.sh(m.GIT + ["status"], TMP)[1])
     check("without a token git runs as before", out == {"argv": ["status"], "token": os.environ.get("GH_TOKEN", "")}, out)
 
+    one, two = [("acme-shop", "/r/shop", "u1")], [("acme-shop", "/r/shop", "u1"), ("acme-shop-admin", "/r/admin", "u2")]
+    check("one repo serves every service; with several the longest matching name wins; no match is no repo; a clients-file client keeps its repo",
+          [m.pick({"repos": one}, "acme-api"), m.pick({"repos": two}, "Acme-Shop-Admin-worker"), m.pick({"repos": two}, "acme-shop"), m.pick({"repos": two}, "acme-api"), m.pick({"repos": []}, "acme-api"), m.pick({"repo": "/x"}, "any")]
+          == [("/r/shop", "u1"), ("/r/admin", "u2"), ("/r/shop", "u1"), ("", ""), ("", ""), ("/x", "")])
+
     s = {"service": "acme-api", "pattern": "db timeout after <*> ms", "count": 12, "status": "pr opened", "pr": "https://github.com/example/shop/pull/3"}
     url, body = m.alert({"name": "acme", "webhook": "https://hooks.slack.com/services/T0/B0/xyz"}, "outcome", "abc123", s)
     check("Slack gets only a text message", url.endswith("/xyz") and list(body) == ["text"] and "db timeout" in body["text"] and "pull/3" in body["text"], body)
