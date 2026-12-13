@@ -160,8 +160,8 @@ learns the token's own service names. A token without a prefix sees everything, 
 tries to cross the line through every endpoint: 61 checks passed (one run, fresh ClickHouse).
 Limits: the client is the service-name prefix, so one client's prefix must not be the start of
 another's (`acme-` and `acme-eu-` would overlap); a secret can no longer contain `:`; clients have
-no saved views or alerts of their own; the Python server ignores the prefix; the 835-check parity
-harness was not rerun after this change.
+no saved views or alerts of their own; the Python server ignores the prefix. The 835-check parity harness
+was rerun after this change: 835 checks, 0 failed.
 
 **Ingest endpoint.** `POST /api/ingest` takes a JSON array of events (`message`, and optionally
 `ts`, `service`, `level`, `host`, `status`, `duration_ms`, `trace_id`), up to 10,000 per request:
@@ -876,8 +876,10 @@ around it. `MAINTAIN_GIT` and `MAINTAIN_GH` name the git and GitHub CLI commands
 `git` and `gh`.
 
 As a service for several clients: `MAINTAIN_CLIENTS=clients.json` names a file with a list of clients,
-each `{"name", "service", "repo", "webhook", "pr"}`. One process then serves them all, each with its
-own folder of incidents and its own hourly limit. Alerts: when an incident opens and when it has an
+each `{"name", "service", "repo", "webhook", "pr", "token"}`. One process then serves them all, each with its
+own folder of incidents and its own hourly limit. `token` is the client's own fastlog token: give each
+client a token limited to its service prefix (see access tokens above) and the server itself keeps
+other clients' logs out of that client's incidents, whatever `service` says. Alerts: when an incident opens and when it has an
 outcome, the loop posts JSON to the client's `webhook` (or `MAINTAIN_WEBHOOK`): a `text` line plus
 `event`, `client`, `incident`, `service`, `pattern`, `count`, `status`, `pr` and `solution`. The
 solution is the end of the agent's answer, which the task asks to close with a summary for the
@@ -899,7 +901,9 @@ the pull request body sits in a code block, where `@names` notify nobody; the ch
 its starting branch; an agent that made no branch led to no push; a failing `gh` was recorded.
 Clients and alerts, with a local webhook receiver: two clients each got their own incident in their
 own folder and the agent ran in their own repo; the webhook got `opened` then `outcome` for its own
-client only, the second carrying the agent's summary; a dead webhook did not stop the loop.
+client only, the second carrying the agent's summary; a dead webhook did not stop the loop. Clients with their
+own tokens: a client with no `service` filter got incidents for its own errors only, and a client
+that named another client's service got nothing. 26 checks in all.
 
 One trial with a real agent (Claude Code 2.1.84, headless, allowed to edit files and run `git` and
 `python`): a 9-line demo service raised `KeyError: 'currency'` on every fourth order; from the
@@ -935,8 +939,7 @@ one more run on the same bug fixed the cause again. One run each, so this shows 
 that the wording cures it. The restart on the fix was done by hand; changes an agent leaves
 uncommitted stay in the checkout.
 
-Not a hosted service yet: the maintainer still reads fastlog with one token for all clients (fastlog
-itself can now give each client its own token); repos are local
+Not a hosted service yet: repos are local
 checkouts, not connected through a GitHub App; agent runs are not sandboxed from each other; infra
 problems get a written recommendation, nothing is restarted or scaled; the webhook body is plain
 JSON, not the PagerDuty or Slack format, and alerts were only sent to a local receiver; the agent

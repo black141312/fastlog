@@ -20,9 +20,11 @@ MAINTAIN_AGENT_TIMEOUT         seconds before an agent run is stopped (default 1
 MAINTAIN_PR                    1 = after the agent, push its branch fix/incident-<id> to origin and open a pull request
 MAINTAIN_GIT / MAINTAIN_GH     the git and GitHub CLI commands for that (default git, gh)
 MAINTAIN_WEBHOOK               URL that gets a JSON POST when an incident opens and when it has an outcome
-MAINTAIN_CLIENTS               JSON file with a list of clients, each {"name", "service", "repo", "webhook", "pr"}:
+MAINTAIN_CLIENTS               JSON file with a list of clients, each {"name", "service", "repo", "webhook", "pr", "token"}:
                                one process then serves them all, each with its own folder under MAINTAIN_DIR, and
-                               MAINTAIN_SERVICE / _REPO / _WEBHOOK / _PR are not used
+                               MAINTAIN_SERVICE / _REPO / _WEBHOOK / _PR are not used. "token" is the client's own
+                               fastlog token (name:secret:prefix on the server), so its logs are read with it and
+                               the server keeps other clients' logs out; without it FASTLOGS_TOKEN is used
 """
 import hashlib, json, os, shlex, subprocess, sys, time, urllib.request
 
@@ -36,8 +38,8 @@ CLIENTS = json.load(open(E("MAINTAIN_CLIENTS"))) if E("MAINTAIN_CLIENTS") else [
     {"name": "", "service": SERVICE, "repo": E("MAINTAIN_REPO", "."), "webhook": E("MAINTAIN_WEBHOOK", ""), "pr": E("MAINTAIN_PR", "") == "1"}]
 
 
-def api(path, body):
-    req = urllib.request.Request(URL + path, json.dumps(body).encode(), {"content-type": "application/json", "authorization": f"Bearer {TOKEN}"})
+def api(c, path, body):
+    req = urllib.request.Request(URL + path, json.dumps(body).encode(), {"content-type": "application/json", "authorization": f"Bearer {c.get('token') or TOKEN}"})
     return json.loads(urllib.request.urlopen(req, timeout=60).read())
 
 
@@ -128,7 +130,7 @@ def run_once(c):
     os.makedirs(d, exist_ok=True)
     spath = os.path.join(d, "state.json")
     state = json.load(open(spath)) if os.path.exists(spath) else {}
-    for p in api("/api/find_errors", {"from": WINDOW, "service": c.get("service", ""), "limit": 50})["patterns"]:
+    for p in api(c, "/api/find_errors", {"from": WINDOW, "service": c.get("service", ""), "limit": 50})["patterns"]:
         iid = hashlib.sha1(f'{p.get("service", "")}\0{p["pattern"]}'.encode()).hexdigest()[:10]
         # ponytail: an error kind is handled once, ever. To have it handled again, delete its entry from state.json.
         if iid in state or int(p["count"]) < MIN_COUNT:
@@ -136,7 +138,7 @@ def run_once(c):
         if sum(s["at"] > time.time() - 3600 for s in state.values()) >= MAX_PER_HOUR:
             print(f"hourly limit of {MAX_PER_HOUR} reached, leaving the rest for later", flush=True)
             break
-        ctx = api("/api/context", {"at": p.get("last_seen"), "service": p.get("service", ""), "before_s": 30, "after_s": 5, "limit": 100})
+        ctx = api(c, "/api/context", {"at": p.get("last_seen"), "service": p.get("service", ""), "before_s": 30, "after_s": 5, "limit": 100})
         path = os.path.abspath(os.path.join(d, f"incident-{iid}.md"))
         with open(path, "w") as f:
             f.write(incident_text(iid, p, ctx.get("rows", [])))

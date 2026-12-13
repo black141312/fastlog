@@ -7,6 +7,7 @@ agent runs, once each. Uses a fake agent (a script that records it was called), 
 import glob, json, os, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 PORT, TOKEN, SVC = 8784, secrets.token_hex(16), "maintest" + secrets.token_hex(3)
+A, B, TOK_A, TOK_B = SVC + "a", SVC + "b", secrets.token_hex(16), secrets.token_hex(16)  # two clients, each with a token limited to its service
 TMP = "/tmp/fastlogs-maintain"
 BASE, REPO, DIR = f"http://127.0.0.1:{PORT}", f"{TMP}/repo", f"{TMP}/incidents"
 shutil.rmtree(TMP, ignore_errors=True)
@@ -14,7 +15,7 @@ for d in ("repo", "meta"):
     os.makedirs(f"{TMP}/{d}")
 with open(f"{TMP}/agent.py", "w") as f:  # the fake agent: note the incident file it was given, fail if ./fail exists
     f.write("import os, sys\nopen('ran.txt', 'a').write(sys.argv[1] + '\\n')\nsys.exit(3 if os.path.exists('fail') else 0)\n")
-ENV = {**os.environ, "FASTLOGS_PORT": str(PORT), "FASTLOGS_TOKENS": f"maintainer:{TOKEN}", "FASTLOGS_DATA": f"{TMP}/meta", "FASTLOGS_ALERTS": "0",
+ENV = {**os.environ, "FASTLOGS_PORT": str(PORT), "FASTLOGS_TOKENS": f"maintainer:{TOKEN},acme:{TOK_A}:{A},globex:{TOK_B}:{B}", "FASTLOGS_DATA": f"{TMP}/meta", "FASTLOGS_ALERTS": "0",
        "FASTLOGS_URL": BASE, "FASTLOGS_TOKEN": TOKEN, "MAINTAIN_SERVICE": SVC, "MAINTAIN_REPO": REPO, "MAINTAIN_DIR": DIR,
        "MAINTAIN_AGENT": f"{sys.executable} {TMP}/agent.py", "MAINTAIN_MAX_PER_HOUR": "2"}
 failed = 0
@@ -164,7 +165,6 @@ try:
     threading.Thread(target=http.server.HTTPServer(("127.0.0.1", 8794), Hook).serve_forever, daemon=True).start()
     with open(f"{TMP}/agent_diag.py", "w") as f:
         f.write("open('ran.txt', 'a').write('x')\nprint('looked at the logs')\nprint('## Summary')\nprint('the disk on db-1 is full; free space or grow the volume')\n")
-    A, B = SVC + "a", SVC + "b"
     for n in "ab":
         os.makedirs(f"{TMP}/repo_{n}")
     with open(f"{TMP}/clients.json", "w") as f:
@@ -181,6 +181,15 @@ try:
     check("the outcome alert carries the agent's summary", len(hooks) == 2 and "disk on db-1 is full" in hooks[1][1]["solution"] and hooks[1][1]["status"] == "agent ok" and "no space left" in hooks[1][1]["text"])
     check("a dead webhook does not stop the loop: the second client still finished", len(sb) == 1 and sb[0]["status"] == "agent ok")
     check("the agent's full answer is kept next to the incident file", len(sa) == 1 and "## Summary" in open(sa[0]["file"][:-3] + ".result.md").read())
+    # Each client read with its own token: acme asks for every service, globex asks for acme's service by name.
+    with open(f"{TMP}/clients2.json", "w") as f:
+        json.dump([{"name": "acme", "service": "", "repo": f"{TMP}/repo_a", "token": TOK_A},
+                   {"name": "globex", "service": A, "repo": f"{TMP}/repo_b", "token": TOK_B}], f)
+    check("clients with their own tokens: maintainer runs", maintain(MAINTAIN_CLIENTS=f"{TMP}/clients2.json", MAINTAIN_DIR=f"{TMP}/multi2", MAINTAIN_MAX_PER_HOUR="10", FASTLOGS_TOKEN="") == 0)
+    sa, sb = state(f"{TMP}/multi2/acme"), state(f"{TMP}/multi2/globex")
+    check("own token, no service filter: only the client's own errors become incidents", len(sa) == 1 and "no space left" in sa[0]["pattern"], str([s["pattern"] for s in sa]))
+    check("own token, asking for another client's service: nothing comes back", sb == [], str(sb))
+    check("the incident's log context was read with the client's token", len(sa) == 1 and "no space left" in open(sa[0]["file"]).read() and "lost its lease" not in open(sa[0]["file"]).read())
 finally:
     srv.terminate()
     srv.wait()
