@@ -91,6 +91,11 @@ try:
     check("Slack: the masked timestamp and level are dropped from the error line, the rest is kept and escaped",
           "```GET /readme failed: TypeError &lt;b&gt; &amp; co```" in opened and "New error in shop" in opened and "Looking for the cause" in opened, opened)
     diag = json.dumps(m.slack_blocks("outcome", "abc123", {**line, "status": "agent ok", "solution": "worked on it\n## Summary\nThe **disk** on db-1 is full."}))
+    long = "## Summary\n**Cause:** the parser returns None.\n\n**Log lines showing it:**\n```\nGET /readme failed\n```\n\nEvery request does this.\n\n**What was changed:**\n- a guard\n\n" + "**Notes:** " + "word " * 300
+    trimmed = json.dumps(m.slack_blocks("outcome", "abc123", {**line, "status": "pr opened", "pr": "https://github.com/example/shop/pull/3", "solution": long}))
+    check("Slack: a long summary is cut to its labelled cause and change, without the log quotes, and capped",
+          "*Cause:* the parser returns None." in trimmed and "*What was changed:*" in trimmed and "Log lines" not in trimmed and "Every request" not in trimmed
+          and trimmed.count("word ") < 150 and "\\u2026" in trimmed, trimmed)
     quiet = json.dumps(m.slack_blocks("opened", "abc123", {"service": "shop", "pattern": "no log lines for 10 minutes", "count": 0, "status": "reported"}))
     check("Slack: an outcome without a pull request shows the agent's summary; a quiet service has its own headline",
           "No fix for shop" in diag and "The *disk* on db-1 is full." in diag and "worked on it" not in diag and "shop went quiet" in quiet and "Seen" not in quiet, diag + quiet)
