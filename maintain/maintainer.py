@@ -105,7 +105,13 @@ def slack_blocks(event, iid, s):
     blocks = [{"type": "header", "text": {"type": "plain_text", "text": head[:150], "emoji": True}}, section(f"```{esc(what)[:2500]}```")]
     summary = s.get("solution", "").split("## Summary")[-1].strip() if event == "outcome" else ""
     if summary:
-        blocks.append(section(re.sub(r"\*\*(.+?)\*\*", r"*\1*", esc(summary[:1500]))))  # the agent writes **bold**, Slack reads *bold*
+        # ponytail: keeps the paragraphs the agent labels in bold (Cause, Fix, What was changed) except its log quotes,
+        # else the first paragraph; the pull request has the rest. Ask the agent for a two-line summary if this guesses badly.
+        paras = re.split(r"\n\s*\n", summary)
+        keep = [p for p in paras if re.match(r"\*\*(?![^*]*\blog)[^*]+\*\*", p, re.I)] or paras[:1]
+        short = "\n\n".join(keep)
+        short = short if len(short) <= 700 else short[:700].rsplit(" ", 1)[0] + " …"
+        blocks.append(section(re.sub(r"\*\*(.+?)\*\*", r"*\1*", esc(short))))  # the agent writes **bold**, Slack reads *bold*
     seen = f"Seen {s['count']} times  ·  " if s.get("count") else ""
     return blocks + [section(note), {"type": "context", "elements": [{"type": "mrkdwn", "text": f"{seen}incident `{iid}`  ·  fastlog"}]}]
 
