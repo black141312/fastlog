@@ -41,10 +41,21 @@ MAINTAIN_GH_APP_ID / _KEY      a GitHub App's id and the path of its private key
                                repository. Not set = the git and gh login of this machine. Needs the openssl command
 MAINTAIN_4XX_MIN               a kind of 4xx answer (404, 401, ...) seen this often in the window, and new or at least
                                tripled against the window before, also becomes an incident (default 20; 0 = off)
+MAINTAIN_SLACK_TOKEN           a Slack bot token (xoxb-..., scope chat:write). Each incident then is one card in
+MAINTAIN_SLACK_CHANNEL         this channel, updated in place as it moves: detected, cause, fix ready, merged, resolved.
+                               Slack incoming-webhook addresses are then not posted to
+MAINTAIN_SLACK_SECRET          the Slack app's signing secret. With it the card has buttons: Approve and merge, Decline,
+MAINTAIN_SLACK_PORT            Show errors. Slack sends the clicks to the fastlog server (/api/slack/actions, see
+                               FASTLOGS_SLACK_FORWARD there), which passes them to this port on 127.0.0.1 (default 8787)
+MAINTAIN_SLACK_APPROVERS       Slack user ids (U...) who may approve or decline, separated by commas ("" = anyone
+                               who can see the card)
+MAINTAIN_RESOLVE_AFTER         after a merge, the incident is resolved once its error has not been logged for this
+                               many seconds (default 300)
+MAINTAIN_PUBLIC_URL            the fastlog server's public address, for the card's "Open in fastlog" button
 MAINTAIN_SILENCE               minutes without any log line from a service that logged at least MAINTAIN_SILENCE_LINES
                                (20) lines in the same span before: an alert, no agent (default 10; 0 = off)
 """
-import base64, hashlib, ipaddress, json, os, re, shlex, socket, subprocess, sys, time, urllib.parse, urllib.request
+import base64, hashlib, hmac, http.server, ipaddress, json, os, queue, re, shlex, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 E = os.environ.get
 URL, TOKEN, SERVICE = os.environ["FASTLOGS_URL"].rstrip("/"), E("FASTLOGS_TOKEN", ""), E("MAINTAIN_SERVICE", "")
@@ -56,6 +67,10 @@ MIN_4XX, SILENCE, SILENCE_LINES = int(E("MAINTAIN_4XX_MIN", "20")), int(E("MAINT
 GH_API, APP_ID, APP_KEY = E("MAINTAIN_GH_API", "https://api.github.com").rstrip("/"), E("MAINTAIN_GH_APP_ID", ""), E("MAINTAIN_GH_APP_KEY", "")
 # With a token, git gets it from the environment of that one command: never on a command line, never written into the checkout.
 CRED = ["-c", "credential.helper=", "-c", 'credential.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f']
+SLACK_TOKEN, SLACK_CHANNEL, SLACK_SECRET = E("MAINTAIN_SLACK_TOKEN", ""), E("MAINTAIN_SLACK_CHANNEL", ""), E("MAINTAIN_SLACK_SECRET", "")
+SLACK_API, SLACK_PORT = E("MAINTAIN_SLACK_API", "https://slack.com/api").rstrip("/"), int(E("MAINTAIN_SLACK_PORT", "8787"))
+APPROVERS, RESOLVE_AFTER, PUBLIC_URL = set(E("MAINTAIN_SLACK_APPROVERS", "").replace(",", " ").split()), int(E("MAINTAIN_RESOLVE_AFTER", "300")), E("MAINTAIN_PUBLIC_URL", "").rstrip("/")
+CLICKS = queue.Queue()  # (action, incident id, Slack user name, Slack user id), filled by the listener thread
 CLIENTS = [] if E("MAINTAIN_CLIENTS") == "server" else json.load(open(E("MAINTAIN_CLIENTS"))) if E("MAINTAIN_CLIENTS") else [
     {"name": "", "service": SERVICE, "repo": E("MAINTAIN_REPO", "."), "webhook": E("MAINTAIN_WEBHOOK", ""), "pr": E("MAINTAIN_PR", "") == "1"}]
 
@@ -85,6 +100,163 @@ def public(url):
         return all(ipaddress.ip_address(a[4][0]).is_global for a in socket.getaddrinfo(urllib.parse.urlsplit(url).hostname or "", None))
     except (OSError, ValueError):
         return False
+
+
+def esc(t):
+    """Text from logs, commits or the agent, made safe to show in Slack."""
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def what(pattern):
+    """The pattern without the masked timestamp and level at its start: "<*>-<*>-<*> <*>,<*> ERROR GET /x failed" -> "GET /x failed"."""
+    return re.sub(r"^(?:<\*>[\s\-:.,T/]*)+(?:(?:ERROR|FATAL|CRITICAL|WARN(?:ING)?|INFO)\s+)?", "", pattern) or pattern
+
+
+def step(s, text):
+    """Add a line to the incident's journey. `text` is Slack markup: escape what comes from outside."""
+    s.setdefault("steps", []).append([time.time(), text])
+
+
+def card_blocks(iid, s):
+    """The incident as one Slack card: what failed, the latest change, each step so far, and the buttons for this moment."""
+    md = lambda t: {"type": "mrkdwn", "text": t[:2900]}
+    phase = s.get("phase", "")
+    icon = {"approval": ":large_yellow_circle:", "merged": ":large_blue_circle:", "resolved": ":large_green_circle:", "declined": ":white_circle:"}.get(phase, ":red_circle:")
+    blocks = [{"type": "section", "text": md(f"{icon} *{esc(s['service'] or 'service')} · {esc(what(s['pattern'])[:160].replace('<*>', '…').replace('*', '∗'))}*")}]  # a * would end the bold
+    if s.get("change"):
+        blocks.append({"type": "context", "elements": [md(f"Latest change before it: {s['change']}")]})
+    # <!date^...> is shown by Slack in each reader's own time zone
+    lines = [f":white_check_mark: <!date^{int(t)}^{{time}}|{time.strftime('%H:%M', time.gmtime(t))} UTC>  {text}" for t, text in s.get("steps", [])]
+    wait = {"fixing": ":mag: Looking for the cause", "approval": ":hourglass_flowing_sand: Waiting for approval",
+            "merged": ":eyes: Watching the logs until the error stops"}.get(phase)
+    blocks.append({"type": "section", "text": md("\n".join(lines + ([wait] if wait else [])) or "Reported")})
+    if s.get("expanded"):
+        # ponytail: the lines kept when it was detected, not a live query; "Open in fastlog" has the live ones
+        blocks.append({"type": "section", "text": md(f"*Errors when it was detected · {s.get('count', '?')} in the window*\n```{esc(chr(10).join(s.get('errors') or ['(none kept)']))[:2500]}```")})
+    btn = lambda text, action, **k: {"type": "button", "text": {"type": "plain_text", "text": text}, "action_id": action, "value": iid, **k}
+    acts = [btn("Approve and merge", "approve", style="primary"), btn("Decline", "decline", style="danger")] if phase == "approval" and SLACK_SECRET else []
+    if s.get("errors") and SLACK_SECRET:
+        acts.append(btn("Hide errors" if s.get("expanded") else "Show errors", "errors"))
+    if s.get("pr"):
+        acts.append(btn("View pull request", "link_pr", url=s["pr"]))
+    if PUBLIC_URL:
+        acts.append(btn("Open in fastlog", "link_ui", url=PUBLIC_URL + "/"))
+    return blocks + ([{"type": "actions", "elements": acts}] if acts else []) + [{"type": "context", "elements": [md(f"incident `{iid}`  ·  fastlog")]}]
+
+
+def slack(method, body):
+    req = urllib.request.Request(f"{SLACK_API}/{method}", json.dumps(body).encode(), {"content-type": "application/json; charset=utf-8", "authorization": f"Bearer {SLACK_TOKEN}"})
+    r = json.loads(urllib.request.urlopen(req, timeout=10).read())
+    if not r.get("ok"):
+        raise ValueError(r.get("error", "slack refused"))
+    return r
+
+
+def card(iid, s):
+    """Post the incident's card to Slack, or update the one already there. A Slack failure never stops the loop."""
+    try:
+        body = {"channel": s.get("slack_channel") or SLACK_CHANNEL, "text": f"{s['service'] or 'service'}: {what(s['pattern'])[:150]}", "blocks": card_blocks(iid, s)}
+        r = slack("chat.update", {**body, "ts": s["slack_ts"]}) if s.get("slack_ts") else slack("chat.postMessage", body)
+        s["slack_ts"], s["slack_channel"] = r["ts"], r["channel"]  # updates need the channel's id, which the first post returns
+    except (OSError, ValueError, KeyError) as e:
+        print(f"incident {iid}: slack failed: {e}", flush=True)
+
+
+class Clicks(http.server.BaseHTTPRequestHandler):
+    """Button clicks from Slack. Only requests signed with the app's signing secret in the last five minutes are taken."""
+    def do_POST(self):
+        n = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(n) if 0 < n <= 1 << 20 else b""
+        ts, sig = self.headers.get("x-slack-request-timestamp", ""), self.headers.get("x-slack-signature", "")
+        want = "v0=" + hmac.new(SLACK_SECRET.encode(), b"v0:" + ts.encode() + b":" + body, hashlib.sha256).hexdigest()
+        ok = ts.isdigit() and abs(time.time() - int(ts)) <= 300 and hmac.compare_digest(want.encode(), sig.encode())
+        if ok:
+            try:
+                p = json.loads(urllib.parse.parse_qs(body.decode())["payload"][0])
+                for a in p.get("actions", []):
+                    CLICKS.put((str(a.get("action_id", "")), str(a.get("value", "")), str(p["user"].get("username") or p["user"].get("name") or p["user"]["id"]), str(p["user"]["id"])))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                ok = False
+        self.send_response(200 if ok else 401)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def clicked(todo):
+    """Act on the clicks received since the last look. Runs in the main thread, which alone reads and writes the state files.
+    ponytail: so a click waits while an agent is running for another incident; give clicks their own worker if that hurts."""
+    while True:
+        try:
+            action, iid, user, uid = CLICKS.get_nowait()
+        except queue.Empty:
+            return
+        for c in todo:
+            spath = os.path.join(DIR, c.get("name", ""), "state.json")
+            state = json.load(open(spath)) if os.path.exists(spath) else {}
+            s = state.get(iid)
+            if not s:
+                continue
+            if action == "errors":
+                s["expanded"] = not s.get("expanded")
+            elif action in ("approve", "decline") and s.get("phase") == "approval" and s.get("pr"):
+                if APPROVERS and uid not in APPROVERS:
+                    print(f"incident {iid}: {action} by {user} ({uid}) ignored: not in MAINTAIN_SLACK_APPROVERS", flush=True)
+                    continue
+                try:
+                    rc, out = sh(GH + (["pr", "merge", s["pr"], "--merge"] if action == "approve" else ["pr", "close", s["pr"]]), s.get("repo") or ".", app_token(s.get("repo_url", "")))
+                except (OSError, subprocess.SubprocessError) as e:
+                    rc, out = 1, str(e)
+                if rc:
+                    step(s, f"{'Merge' if action == 'approve' else 'Close'} asked by {esc(user)} failed · {esc(out[-150:])}")
+                elif action == "approve":
+                    step(s, f"Approved by {esc(user)} · merged")
+                    s.update(phase="merged", status="merged", merged_at=time.time())
+                else:
+                    step(s, f"Declined by {esc(user)} · pull request closed")
+                    s.update(phase="declined", status="declined")
+                print(f"incident {iid}: {action} by {user}: {s['status']}", flush=True)
+            else:
+                continue
+            card(iid, s)
+            save(state, spath)
+
+
+def latest_change(repo, url):
+    """The checkout's newest commit as Slack text: the change most likely behind a new error. A guess, and shown as one."""
+    try:
+        if url:
+            sh(GIT + ["pull", "-q", "--ff-only"], repo, app_token(url))
+        rc, out = sh(GIT + ["log", "-1", "--format=%H %s"], repo)
+        web = (url or sh(GIT + ["remote", "get-url", "origin"], repo)[1]).strip().removesuffix(".git")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if rc or not re.match(r"[0-9a-f]{40} ", out):
+        return ""
+    sha, subject = out.splitlines()[0].split(" ", 1)
+    return (f"<{web}/commit/{sha}|`{sha[:7]}`>" if re.match(r"https://github\.com/[\w.-]+/[\w.-]+$", web) else f"`{sha[:7]}`") + f" {esc(subject[:120])}"
+
+
+def watch(c, state):
+    """After a merge the incident stays open until its error has stopped being logged."""
+    for iid, s in state.items():
+        if s.get("phase") != "merged" or time.time() - s.get("merged_at", 0) < RESOLVE_AFTER:
+            continue
+        # ponytail: find_errors only; a 4xx incident is called resolved after the wait without being looked for
+        seen = api(c, "/api/find_errors", {"from": int((time.time() - RESOLVE_AFTER) * 1000), "service": s["service"], "limit": 50})["patterns"]
+        if not any(p["pattern"] == s["pattern"] for p in seen):
+            span = f"{RESOLVE_AFTER // 60} minutes" if RESOLVE_AFTER >= 120 else f"{RESOLVE_AFTER} seconds"
+            step(s, f"Resolved · not logged for {span}")
+            s.update(phase="resolved", status="resolved")
+        elif not s.get("late") and time.time() - s["merged_at"] > 6 * RESOLVE_AFTER:
+            step(s, "Still failing after the merge · is the fix deployed?")
+            s["late"] = True
+        else:
+            continue
+        print(f"incident {iid}: {s['steps'][-1][1]}", flush=True)
+        card(iid, s)
 
 
 def slack_blocks(event, iid, s):
@@ -135,6 +307,10 @@ def alert(c, event, iid, s):
 
 def notify(c, event, iid, s):
     """Post an incident to the client's webhook. A webhook that fails never stops the loop."""
+    if SLACK_TOKEN:
+        card(iid, s)
+        if urllib.parse.urlsplit(c.get("webhook") or "").hostname == "hooks.slack.com":
+            return
     if not c.get("webhook"):
         return
     url, body = alert(c, event, iid, s)
@@ -299,7 +475,7 @@ def silent(c, d, state):
         if n < SILENCE_LINES or after.get(svc) or iid in state:
             continue
         s = state[iid] = {"at": time.time(), "service": svc, "pattern": f"no log lines for {SILENCE} minutes ({n} in the {SILENCE} minutes before)",
-                          "count": 0, "file": "", "status": "reported"}
+                          "count": 0, "file": "", "status": "reported", "steps": [[time.time(), "Detected · nothing to fix from, so no fix is attempted"]]}
         print(f"incident {iid}: {svc}: {s['pattern']}", flush=True)
         notify(c, "opened", iid, s)
 
@@ -312,6 +488,8 @@ def run_once(c):
     if SILENCE:
         silent(c, d, state)
         save(state, spath)
+    watch(c, state)
+    save(state, spath)
     found = api(c, "/api/find_errors", {"from": WINDOW, "service": c.get("service", ""), "limit": 50})["patterns"]
     if MIN_4XX:
         # 4xx answers are not errors to find_errors. A kind of them that is new or has tripled is treated as one.
@@ -334,10 +512,16 @@ def run_once(c):
             f.write(incident_text(iid, p, ctx.get("rows", [])))
         # Saved before the agent starts: if this process dies mid-run, the incident is not handed out (and paid for) twice.
         s = state[iid] = {"at": time.time(), "service": p.get("service", ""), "pattern": p["pattern"], "count": p["count"], "file": path,
-                          "status": "agent running" if agent else "reported"}
+                          "status": "agent running" if agent else "reported", "phase": "fixing" if agent else "",
+                          "steps": [[time.time(), f"Detected · {p['count']} errors"]], "repo": repo, "repo_url": url,
+                          "errors": [f"{str(r[0])[11:19] or r[0]} {r[-1]}"[:400] for r in ctx.get("rows", []) if str(r[2]).upper() in ("ERROR", "FATAL", "CRITICAL")][-3:]
+                                    or [str(p["sample"])[:400]] * bool(p.get("sample"))}  # the context can be all healthy lines
+        if repo and SLACK_TOKEN:
+            s["change"] = latest_change(repo, url)
         save(state, spath)
         print(f"incident {iid}: {s['service']}: {s['pattern']}", flush=True)
         notify(c, "opened", iid, s)
+        save(state, spath)  # the card's Slack address
         if not agent:
             continue
         try:
@@ -354,9 +538,16 @@ def run_once(c):
                 f.write(a.stdout)
             # ponytail: the alert carries the end of the agent's answer, where the task asks for the summary
             s["status"], s["solution"] = "agent ok" if a.returncode == 0 else f"agent exit {a.returncode}", a.stdout.strip()[-3000:]
+            cause = re.search(r"\*\*Cause:?\*\*:?\s*(.+)", s["solution"].split("## Summary")[-1])
+            if cause:
+                step(s, "Cause found · " + esc(re.split(r"(?<=[.!?])\s", cause[1])[0][:160]))
             if pr:
                 if a.returncode == 0:
                     s["status"], s["pr"] = open_pr(iid, p, repo, app_token(url), c.get("automerge", False))
+                    if s["pr"]:
+                        step(s, f"Fix ready · <{s['pr']}|pull request #{esc(s['pr'].rstrip('/').rsplit('/', 1)[-1])}>" + (" · merges when its checks pass" if "merges" in s["status"] else ""))
+                        # with auto-merge GitHub decides; otherwise a person does, on the card
+                        s.update({"phase": "merged", "merged_at": time.time()} if "merges" in s["status"] else {"phase": "approval"})
                 # ponytail: back to the starting branch so the next fix does not build on this one;
                 # uncommitted leftovers from an agent are not cleaned up and would block this checkout.
                 sh(GIT + ["checkout", "-q", start], repo)
@@ -364,12 +555,18 @@ def run_once(c):
             s["status"] = "agent or git timeout"
         except OSError as e:
             s["status"] = f"agent or git not started: {e}"
+        if s.get("phase") == "fixing":
+            step(s, "No fix · " + esc(s["status"][:150]))
+            s["phase"] = ""
         save(state, spath)
         print(f"incident {iid}: {s['status']}", flush=True)
         notify(c, "outcome", iid, s)
+        save(state, spath)  # the card's Slack address
 
 
 if __name__ == "__main__":
+    if SLACK_TOKEN and SLACK_SECRET:  # 127.0.0.1 only: the fastlog server is what Slack reaches
+        threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", SLACK_PORT), Clicks).serve_forever, daemon=True).start()
     while True:
         try:
             todo = clients()
@@ -378,6 +575,7 @@ if __name__ == "__main__":
             todo = []
             if "--once" in sys.argv:
                 sys.exit(1)
+        clicked(todo)
         for c in todo:
             try:
                 run_once(c)
@@ -387,4 +585,7 @@ if __name__ == "__main__":
                     sys.exit(1)
         if "--once" in sys.argv:
             break
-        time.sleep(EVERY)
+        try:
+            CLICKS.put(CLICKS.get(timeout=EVERY))  # a click ends the wait early
+        except queue.Empty:
+            pass
