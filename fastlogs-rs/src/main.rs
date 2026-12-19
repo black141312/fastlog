@@ -7,7 +7,9 @@
 //! New: /api/ai/{ingest,trace,usage,search}; /api/{patterns,find_errors,diagnose} (MCP tools in Python).
 //! /api/views, /api/alerts, /api/audit (same SQLite file as the Python server) and the alert loop.
 //! /api/ask (plain English -> query, nl.rs) and the MCP server at /mcp (mcp.rs).
+//! /api/costs: what the month cost each team (costs.rs); /api/costs/run: the maintainer reports a fix attempt's cost.
 mod ai;
+mod costs;
 mod engine;
 mod mcp;
 mod meta;
@@ -246,7 +248,7 @@ async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
         }
         // Views, alerts, the audit log, table statistics and the client list are shared by all clients: not for scoped tokens.
         let path = req.uri().path();
-        if !scope.is_empty() && ["/api/views", "/api/alerts", "/api/audit", "/api/stats", "/api/clients"].iter().any(|p| path.starts_with(p)) {
+        if !scope.is_empty() && ["/api/views", "/api/alerts", "/api/audit", "/api/stats", "/api/clients", "/api/costs/run"].iter().any(|p| path.starts_with(p)) {
             return (StatusCode::FORBIDDEN, Json(json!({"error": "not available to a token limited to one service prefix"}))).into_response();
         }
     }
@@ -387,6 +389,40 @@ async fn api_client_delete(State(a): St, Extension(who): Extension<Who>, Path(na
     Ok(Json(json!({"deleted": deleted})))
 }
 
+/// What a month cost: per team, per day, and each fix attempt. `?month=2026-12` (default: this month, UTC).
+/// A token limited to one service prefix sees its own team only; a full-access token sees the installation.
+async fn api_costs(State(a): St, Extension(who): Extension<Who>, Query(p): Query<HashMap<String, String>>) -> R {
+    let month = p.get("month").cloned().unwrap_or_else(|| chrono::Utc::now().format("%Y-%m").to_string());
+    let first = chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").ok().filter(|_| month.len() == 7);
+    let Some((first, next)) = first.and_then(|f| Some((f, f.checked_add_months(chrono::Months::new(1))?))) else {
+        return engine::err("month: a year and month like 2026-12");
+    };
+    let scope = engine::scope();
+    let teams: Vec<(String, String)> = if scope.is_empty() {
+        a.tokens.read().unwrap_or_else(|p| p.into_inner()).iter().filter(|t| !t.2.is_empty()).map(|t| (t.0.clone(), t.2.clone())).collect()
+    } else {
+        vec![(who.0.clone(), scope.clone())]
+    };
+    // ponytail: reads every message of the month to add up its length. Keep bytes in the hourly rollup when this gets slow.
+    let sql = "SELECT service, toString(toDate(ts)) AS day, count() AS lines, sum(length(message)) AS bytes FROM logs WHERE $__timeFilter(ts) GROUP BY service, day ORDER BY day, service";
+    let logs = a.eng.query(sql, &json!(first.to_string()), &json!(next.to_string()), 50000, 30.0, true).await?;
+    let runs = a.meta.fix_runs(&month, &scope)?;
+    Ok(Json(costs::bill(&month, &teams, logs["rows"].as_array().map_or(&[][..], |r| r), &runs, &costs::Rates::from_env(), scope.is_empty())))
+}
+
+/// The maintainer reports what a fix attempt cost: {incident, service, ts (epoch seconds), usd, input_tokens,
+/// output_tokens, outcome}. Sent again when the outcome changes. Full-access tokens only (the auth layer refuses scoped ones).
+async fn api_cost_run(State(a): St, Json(b): Json<Value>) -> R {
+    let (incident, service, usd) = (s(&b, "incident"), s(&b, "service"), b["usd"].as_f64().unwrap_or(0.0));
+    if incident.is_empty() || incident.len() > 64 || service.len() > 200 || !usd.is_finite() || !(0.0..=100000.0).contains(&usd) {
+        return engine::err("incident: 1 to 64 characters; service: up to 200; usd: 0 or more");
+    }
+    let at = b["ts"].as_f64().and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t as i64, 0)).unwrap_or_else(chrono::Utc::now);
+    let outcome: String = s(&b, "outcome").chars().take(200).collect();
+    a.meta.save_fix_run(incident, &at.format("%Y-%m-%d %H:%M:%S").to_string(), service, usd, i(&b, "input_tokens", 0), i(&b, "output_tokens", 0), &outcome)?;
+    Ok(Json(json!({"saved": incident})))
+}
+
 async fn signup_page(State(a): St) -> Response {
     match tokio::fs::read_to_string(std::path::Path::new(&a.web).with_file_name("signup.html")).await {
         Ok(page) => ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response(),
@@ -472,6 +508,8 @@ async fn main() {
         .route("/api/rotate", post(api_rotate))
         .route("/api/repos", post(api_repos))
         .route("/api/slack/actions", post(slack_actions))
+        .route("/api/costs", get(api_costs))
+        .route("/api/costs/run", post(api_cost_run))
         .route("/mcp", post(mcp::handle))
         .route("/api/ask", post(api_ask))
         .route("/api/query", post(api_query))

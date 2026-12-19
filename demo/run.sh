@@ -15,6 +15,8 @@
 #                   (or each line written to $T/break, e.g. "echo 2 > /tmp/fastlogs-demo/break") deploys a bad change
 # DEMO_HOLD=600     keep everything running this many seconds at the end, to look around in the fastlog UI
 # DEMO_NO_SLACK=1   post nothing to Slack
+# DEMO_STANDIN_COST a made-up cost in dollars for the stand-in agent's run, to rehearse the Costs tab (default 0).
+#                   A real run reports its own cost. DEMO_PRICE_GB / DEMO_PRICE_MONTH / DEMO_HOSTING_COST: the example rates
 # DEMO_HOME         folder (on the Windows side, the agent is a Windows program) that holds the demo repo checkout
 #                   and slack-webhook.txt (default /mnt/c/Users/ADMIN/Desktop/fastlog-trials)
 # Slack card with buttons: put the Slack app's bot token in slack-bot-token.txt and its signing secret in
@@ -99,6 +101,8 @@ if [ -n "$CARD" ]; then
   fi
 fi
 # Without the Slack card there is no access token: the server listens on this machine only (127.0.0.1).
+# Example rates for the Costs tab (not a price list): per GB of logs, the fixed monthly fee, what this machine "costs" us.
+export FASTLOGS_PRICE_GB=${DEMO_PRICE_GB:-0.50} FASTLOGS_PRICE_MONTH=${DEMO_PRICE_MONTH:-499} FASTLOGS_HOSTING_COST=${DEMO_HOSTING_COST:-120}
 FASTLOGS_DATA=$T/meta FASTLOGS_ALERTS=0 ./fastlogs-rs/target/release/fastlogs > $T/server.log 2>&1 &
 PIDS="$PIDS $!"
 FASTLOGS_SERVICE=$SVCNAME FASTLOGS_LOG_FILES="$T/logs/*.log" VECTOR_DATA_DIR=$T/vector vector -q --dangerously-allow-env-var-interpolation --config shipper/vector.yaml > $T/vector.log 2>&1 &

@@ -16,6 +16,7 @@ for d in ("repo", "meta"):
 with open(f"{TMP}/agent.py", "w") as f:  # the fake agent: note the incident file it was given, fail if ./fail exists
     f.write("import os, sys\nopen('ran.txt', 'a').write(sys.argv[1] + '\\n')\nsys.exit(3 if os.path.exists('fail') else 0)\n")
 ENV = {**os.environ, "FASTLOGS_PORT": str(PORT), "FASTLOGS_TOKENS": f"maintainer:{TOKEN},acme:{TOK_A}:{A},globex:{TOK_B}:{B}", "FASTLOGS_DATA": f"{TMP}/meta", "FASTLOGS_ALERTS": "0",
+       "FASTLOGS_PRICE_GB": "1000000", "FASTLOGS_AI_CAP": "0.2", "FASTLOGS_HOSTING_COST": "40",
        "FASTLOGS_URL": BASE, "FASTLOGS_TOKEN": TOKEN, "MAINTAIN_SERVICE": SVC, "MAINTAIN_REPO": REPO, "MAINTAIN_DIR": DIR,
        "MAINTAIN_AGENT": f"{sys.executable} {TMP}/agent.py", "MAINTAIN_MAX_PER_HOUR": "2"}
 failed = 0
@@ -27,8 +28,8 @@ def check(name, ok, detail=""):
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f"   {detail}" if detail or not ok else ""), flush=True)
 
 
-def api(path, body=None):
-    req = urllib.request.Request(BASE + path, None if body is None else json.dumps(body).encode(), {"content-type": "application/json", "authorization": f"Bearer {TOKEN}"})
+def api(path, body=None, token=TOKEN):
+    req = urllib.request.Request(BASE + path, None if body is None else json.dumps(body).encode(), {"content-type": "application/json", "authorization": f"Bearer {token}"})
     try:
         return 200, json.loads(urllib.request.urlopen(req, timeout=30).read())
     except urllib.error.HTTPError as e:
@@ -190,6 +191,34 @@ try:
     check("own token, no service filter: only the client's own errors become incidents", len(sa) == 1 and "no space left" in sa[0]["pattern"], str([s["pattern"] for s in sa]))
     check("own token, asking for another client's service: nothing comes back", sb == [], str(sb))
     check("the incident's log context was read with the client's token", len(sa) == 1 and "no space left" in open(sa[0]["file"]).read() and "lost its lease" not in open(sa[0]["file"]).read())
+
+    # Costs: an agent that says what its run cost, the Costs page data, and the monthly AI budget (0.2 here).
+    SVC3, DIR3 = SVC + "cost", f"{TMP}/incidents3"
+    with open(f"{TMP}/agent_cost.py", "w") as f:
+        f.write("import json\nopen('ran.txt', 'a').write('x')\nprint('noise before the answer')\n"
+                "print(json.dumps({'result': '## Summary\\nfixed it', 'total_cost_usd': 0.25, 'usage': {'input_tokens': 100, 'cache_read_input_tokens': 900, 'output_tokens': 50}}))\n")
+    os.makedirs(f"{TMP}/repo3")
+    cost_env = dict(MAINTAIN_SERVICE=SVC3, MAINTAIN_REPO=f"{TMP}/repo3", MAINTAIN_DIR=DIR3, MAINTAIN_MAX_PER_HOUR="10", MAINTAIN_AGENT=f"{sys.executable} {TMP}/agent_cost.py")
+    ingest(10, "ERROR", "ledger out of balance for account {i}", SVC3)
+    maintain(**cost_env)
+    st = state(DIR3)
+    check("the agent's cost is kept with the incident, and its answer without the JSON around it",
+          len(st) == 1 and st[0].get("cost") == {"usd": 0.25, "input_tokens": 1000, "output_tokens": 50} and open(st[0]["file"][:-3] + ".result.md").read() == "## Summary\nfixed it", str(st[0].get("cost") if st else ""))
+    code, costs = api("/api/costs")
+    team = next((t for t in costs["teams"] if t["team"] == SVC3), {}) if code == 200 else {}
+    check("Costs: the service has one fix attempt charged 0.25, its log volume, and is over its AI budget",
+          team.get("fix_runs") == 1 and team.get("ai_charge") == 0.25 and team.get("log_lines") == 10 and team.get("log_charge", 0) > 0 and team.get("ai_paused") is True, str(team or costs))
+    check("Costs: the fix attempt is listed with its outcome, and a full-access token sees what the month cost us",
+          code == 200 and [(r["service"], r["outcome"], r["charge"]) for r in costs["runs"] if r["service"] == SVC3] == [(SVC3, "agent ok", 0.25)] and costs["ours"]["hosting"] == 40)
+    ingest(10, "ERROR", "rounding differs on invoice line {i}", SVC3)
+    maintain(**cost_env)
+    st = state(DIR3)
+    check("over the AI budget: the next error is reported, no agent is run", len(st) == 2 and st[1]["status"] == "reported" and "budget" in st[1]["steps"][-1][1] and open(f"{TMP}/repo3/ran.txt").read() == "x",
+          str([s["status"] for s in st]))
+    code, own = api("/api/costs", token=TOK_A)
+    check("Costs with a team's token: its own team only, nothing about our costs", code == 200 and [t["team"] for t in own["teams"]] == ["acme"] and "ours" not in own and own["teams"][0]["log_lines"] == 10, str(own)[:300])
+    check("a team's token cannot report costs", api("/api/costs/run", {"incident": "x", "service": A, "usd": 0}, token=TOK_A)[0] == 403)
+    check("a bad month is refused", api("/api/costs?month=2026-13")[0] == 400)
 finally:
     srv.terminate()
     srv.wait()

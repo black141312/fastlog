@@ -18,3 +18,7 @@ press Enter. The comment at the top of `run.sh` lists the settings.
 `DEMO_LIVE=1 DEMO_AUTO=1 bash demo/run.sh` stays up until Ctrl-C. Logs keep flowing; tick **Live** on the site's Search
 tab to watch them. Enter deploys a bad change (`2` then Enter for the other one), and a fix merged to `main` is deployed
 by itself within a few seconds. Add `DEMO_REHEARSE=1 DEMO_NO_SLACK=1` to practise without a model or Slack.
+
+The site's **Costs** tab shows the log volume and each fix attempt with what it cost, priced with example rates
+(`DEMO_PRICE_GB`, `DEMO_PRICE_MONTH`, `DEMO_HOSTING_COST`; they are not a price list). A real run reports the agent's
+own cost; in a rehearsal set `DEMO_STANDIN_COST=0.42` to give the stand-in a made-up one.

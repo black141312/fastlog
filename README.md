@@ -1031,6 +1031,29 @@ should run with as little access as it needs. An error kind that comes back afte
 reopened. Latency and outage problems that log no errors are not noticed. One loop serves one
 repository.
 
+### Costs per team
+
+One installation (its own ClickHouse and server) serves one company; no two companies share a database. Inside it,
+each team is a client with its own token and service prefix. The **Costs** tab of the site, and `GET /api/costs?month=2026-12`,
+show what a month cost:
+
+- **Logs**: lines and bytes of log text per team and per day, counted from the stored logs, times `FASTLOGS_PRICE_GB`.
+- **AI fixes**: every run of the coding agent with its tokens, outcome and cost, also a run that found no fix or whose
+  fix was declined. The maintainer reads the cost from the agent's output (Claude Code with `--output-format json`
+  prints `total_cost_usd`) and reports it to the server. It is charged at cost, plus `FASTLOGS_AI_MARKUP` percent.
+- **Monthly fee**: `FASTLOGS_PRICE_MONTH`, a line for the company, not for a team.
+
+A team's token sees its own row only. A full-access token sees every team, the fee, and what the month cost us
+(`FASTLOGS_HOSTING_COST` plus the AI runs) with the margin. With `FASTLOGS_AI_CAP` set, a team whose AI charge for the
+month has reached it gets its new errors reported but not fixed until the next month; if the maintainer cannot ask the
+server, it leaves the error for the next round instead of spending.
+
+Checked by `maintain/check.py` (an agent that reports a cost, the Costs data, the cap, a team's own view) and unit tests in
+`costs.rs` and `meta.rs`. Not done: invoices, payment, currencies other than US dollars, a per-team cap (the cap is
+one figure for every team), and one view across several installations. Log bytes are added up by reading the month's
+messages, which will need a rollup on a large installation. An agent run that is stopped by the timeout is counted
+with a cost of 0, because it never got to report one.
+
 ## Files
 
 - `maintain/maintainer.py` — loop that turns new error kinds into incident files and agent runs; `maintain/check.py` — its end-to-end check; `maintain/signup_check.py` — sign-up to pull request, end to end; `maintain/app_check.py` — GitHub App tokens, alert formats, webhook rule

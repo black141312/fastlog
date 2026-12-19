@@ -52,10 +52,14 @@ MAINTAIN_SLACK_APPROVERS       Slack user ids (U...) who may approve or decline,
 MAINTAIN_RESOLVE_AFTER         after a merge, the incident is resolved once its error has not been logged for this
                                many seconds (default 300)
 MAINTAIN_PUBLIC_URL            the fastlog server's public address, for the card's "Open in fastlog" button
+Cost of the fix attempts: when the agent command prints one JSON object with "result" and "total_cost_usd" (Claude Code with
+                               --output-format json), the run's cost is sent to the fastlog server (POST /api/costs/run, needs a
+                               full-access FASTLOGS_TOKEN) and shows on its Costs page. With FASTLOGS_AI_CAP set on the server, a
+                               team whose AI charge for the month has reached it gets alerts only until the next month
 MAINTAIN_SILENCE               minutes without any log line from a service that logged at least MAINTAIN_SILENCE_LINES
                                (20) lines in the same span before: an alert, no agent (default 10; 0 = off)
 """
-import base64, hashlib, hmac, http.server, ipaddress, json, os, queue, re, shlex, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
+import base64, hashlib, hmac, http.server, ipaddress, json, os, queue, re, shlex, socket, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 E = os.environ.get
 URL, TOKEN, SERVICE = os.environ["FASTLOGS_URL"].rstrip("/"), E("FASTLOGS_TOKEN", ""), E("MAINTAIN_SERVICE", "")
@@ -81,6 +85,42 @@ def api(c, path, body=None):
         headers["x-fastlogs-scope"] = c["scope"]
     req = urllib.request.Request(URL + path, None if body is None else json.dumps(body).encode(), headers)
     return json.loads(urllib.request.urlopen(req, timeout=60).read())
+
+
+def agent_answer(out):
+    """(answer text, cost) of an agent run. An agent that ends its output with one JSON object holding "total_cost_usd"
+    (Claude Code with --output-format json) tells us what the run cost; any other output is the answer, cost unknown."""
+    try:
+        j = json.loads(out.strip().splitlines()[-1])
+        u = j.get("usage") or {}
+        cost = {"usd": float(j["total_cost_usd"]), "output_tokens": int(u.get("output_tokens") or 0),
+                "input_tokens": sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))}
+        return str(j.get("result") or out), cost
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return out, {}
+
+
+def bill(iid, s):
+    """Tell the fastlog server what this incident's fix attempt cost and how it stands, for its Costs page. Never stops the loop."""
+    if s.get("cost") is None:  # no agent was run for it
+        return
+    try:
+        api({}, "/api/costs/run", {"incident": iid, "service": s["service"], "ts": s["at"], "outcome": s["status"][:200], **s["cost"]})
+    except (OSError, ValueError) as e:
+        print(f"incident {iid}: cost not recorded: {e}", flush=True)
+
+
+def paused(c, service):
+    """True if this service's team has used up its AI budget for the month (FASTLOGS_AI_CAP on the server).
+    Raises OSError when the server cannot say: the caller then leaves the incident for the next round instead of spending."""
+    try:
+        teams = api(c, "/api/costs")["teams"]
+    except urllib.error.HTTPError as e:
+        if e.code == 404:  # a server from before budgets
+            return False
+        raise
+    hit = max((t for t in teams if service.startswith(t["prefix"])), key=lambda t: len(t["prefix"]), default=None)
+    return bool(hit and hit["ai_paused"])
 
 
 def save(state, path):
@@ -221,6 +261,7 @@ def clicked(todo):
             else:
                 continue
             card(iid, s)
+            bill(iid, s)
             save(state, spath)
 
 
@@ -257,6 +298,7 @@ def watch(c, state):
             continue
         print(f"incident {iid}: {s['steps'][-1][1]}", flush=True)
         card(iid, s)
+        bill(iid, s)
 
 
 def slack_blocks(event, iid, s):
@@ -506,6 +548,15 @@ def run_once(c):
             break
         repo, url = pick(c, p.get("service", ""))
         agent, pr = AGENT if repo else "", bool(c.get("pr", False) and repo)
+        over = False
+        if agent:
+            try:
+                over = paused(c, p.get("service", ""))
+            except OSError as e:
+                print(f"could not check the AI budget ({e}); leaving this error for the next round", flush=True)
+                continue
+            if over:
+                agent = ""
         ctx = api(c, "/api/context", {"at": p.get("last_seen"), "service": p.get("service", ""), "before_s": 30, "after_s": 5, "limit": 100})
         path = os.path.abspath(os.path.join(d, f"incident-{iid}.md"))
         with open(path, "w") as f:
@@ -513,7 +564,7 @@ def run_once(c):
         # Saved before the agent starts: if this process dies mid-run, the incident is not handed out (and paid for) twice.
         s = state[iid] = {"at": time.time(), "service": p.get("service", ""), "pattern": p["pattern"], "count": p["count"], "file": path,
                           "status": "agent running" if agent else "reported", "phase": "fixing" if agent else "",
-                          "steps": [[time.time(), f"Detected · {p['count']} errors"]], "repo": repo, "repo_url": url,
+                          "steps": [[time.time(), f"Detected · {p['count']} errors"]] + [[time.time(), "No fix attempted · this team's AI budget for the month is used up"]] * over, "repo": repo, "repo_url": url,
                           "errors": [f"{str(r[0])[11:19] or r[0]} {r[-1]}"[:400] for r in ctx.get("rows", []) if str(r[2]).upper() in ("ERROR", "FATAL", "CRITICAL")][-3:]
                                     or [str(p["sample"])[:400]] * bool(p.get("sample"))}  # the context can be all healthy lines
         if repo and SLACK_TOKEN:
@@ -532,12 +583,14 @@ def run_once(c):
             # The agent reads logs written by the outside world, so it does not get our fastlog token or the app key's path.
             # ponytail: it still runs as this user on this machine; a container per run is the real wall.
             env = {k: v for k, v in os.environ.items() if k not in ("FASTLOGS_TOKEN", "MAINTAIN_GH_APP_KEY", "MAINTAIN_GH_APP_ID", "GH_TOKEN")}
+            s["cost"] = {}  # an attempt is counted from here on, also one that times out before it can say what it cost
             a = subprocess.run(shlex.split(agent) + [path], cwd=repo, env=env, timeout=AGENT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-            print(a.stdout, flush=True)
+            answer, s["cost"] = agent_answer(a.stdout)
+            print(answer, flush=True)
             with open(path[:-3] + ".result.md", "w") as f:
-                f.write(a.stdout)
+                f.write(answer)
             # ponytail: the alert carries the end of the agent's answer, where the task asks for the summary
-            s["status"], s["solution"] = "agent ok" if a.returncode == 0 else f"agent exit {a.returncode}", a.stdout.strip()[-3000:]
+            s["status"], s["solution"] = "agent ok" if a.returncode == 0 else f"agent exit {a.returncode}", answer.strip()[-3000:]
             cause = re.search(r"\*\*Cause:?\*\*:?\s*(.+)", s["solution"].split("## Summary")[-1])
             if cause:
                 step(s, "Cause found · " + esc(re.split(r"(?<=[.!?])\s", cause[1])[0][:160]))
@@ -559,7 +612,8 @@ def run_once(c):
             step(s, "No fix · " + esc(s["status"][:150]))
             s["phase"] = ""
         save(state, spath)
-        print(f"incident {iid}: {s['status']}", flush=True)
+        print(f"incident {iid}: {s['status']}" + (f" (cost ${s['cost']['usd']:.2f})" if s.get("cost") else ""), flush=True)
+        bill(iid, s)
         notify(c, "outcome", iid, s)
         save(state, spath)  # the card's Slack address
 
