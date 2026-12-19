@@ -161,7 +161,7 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
       <div class="sgrid">
         <div id="sFields" aria-label="Fields"></div>
         <div>
-          <div class="bar" style="margin:0 0 8px"><label class="note"><input type="checkbox" id="sWrap" checked> Wrap long lines</label><span class="note" id="sColsNote"></span></div>
+          <div class="bar" style="margin:0 0 8px"><label class="note"><input type="checkbox" id="sWrap" checked> Wrap long lines</label><label class="note" title="Search again every 3 seconds"><input type="checkbox" id="sLive"> Live</label><span class="note" id="sColsNote"></span></div>
           <div class="lines" id="sLines" hidden></div>
           <div class="bar" style="margin:10px 0 0"><button class="ghost" id="sMore" hidden>Load older</button><span class="note" id="sNote"></span></div>
         </div>
@@ -511,6 +511,8 @@ function paintStats() { const d = $('sStats').dataset; $('sStats').innerHTML = (
 $('qBtn').onclick = () => { delete $('sStats').dataset.total; delete $('sStats').dataset.lines; delete $('sStats').dataset.agg; doSearch(); };
 $('q').addEventListener('keydown', e => { if (e.key === 'Enter') $('qBtn').onclick(); });
 $('sMore').onclick = () => doSearch(true);
+// Live: the same search again every 3 s. Paused while a line is open or the tab is hidden, so nothing is pulled from under the reader.
+setInterval(() => { if ($('sLive').checked && mode === 'search' && !document.hidden && !document.querySelector('.detail')) doSearch(); }, 3000);
 $('sFacets').addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return;
   const v = b.dataset.v, term = `${b.dataset.f}=${/^[\w.\-]+$/.test(v) ? v : '"' + v + '"'}`; if (!$('q').value.includes(term)) $('q').value = ($('q').value + ' ' + term).trim(); $('qBtn').onclick(); });
 $('sLines').addEventListener('click', async e => {

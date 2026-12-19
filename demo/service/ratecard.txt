@@ -1,0 +1,5 @@
+Rate card (demo data)
+
+Base charge per pickup      40.00
+Per kg                      12.50
+Cash on delivery handling    1.5 percent of the order value

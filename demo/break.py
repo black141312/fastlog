@@ -2,10 +2,10 @@
 import sys
 
 BREAKS = {
-    # a query parameter without "=" (/search?q=mug&exact) now crashes
+    # a query parameter without "=" (/serviceability?pincode=400001&cod) now crashes
     "1": ("        value = urlunquote(nv[1].replace('+', ' '), encoding) if len(nv) > 1 else ''\n",
           "        value = urlunquote(nv[1].replace('+', ' '), encoding)\n"),
-    # an unreadable date header (If-Modified-Since: yesterday) now crashes
+    # an unreadable date header (If-Modified-Since: yesterday on /ratecard) now crashes
     "2": ("        return calendar.timegm(ts[:8] + (0, )) - (ts[9] or 0)\n    except (ValueError, OverflowError, TypeError):",
           "        return calendar.timegm(ts[:8] + (0, )) - (ts[9] or 0)\n    except (ValueError, OverflowError):"),
 }
