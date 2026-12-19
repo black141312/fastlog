@@ -1,7 +1,7 @@
 # Live demo on one laptop
 
-`bash demo/run.sh` (inside WSL, from the repo root) runs the whole loop in about three minutes: a small shop
-service with steady traffic, a bad deploy, fastlog noticing the new error, a coding agent fixing it, a pull
+`bash demo/run.sh` (inside WSL, from the repo root) runs the whole loop in about three minutes: a small
+shipment-tracking service (made-up data, `demo/service/`) with steady traffic, a bad deploy, fastlog noticing the new error, a coding agent fixing it, a pull
 request on GitHub, two Slack messages, then merge, restart and no more errors. It stops at each step until you
 press Enter. The comment at the top of `run.sh` lists the settings.
 
@@ -12,3 +12,9 @@ press Enter. The comment at the top of `run.sh` lists the settings.
 - Slack: put an incoming-webhook address in `slack-webhook.txt` in `DEMO_HOME`. Without the file no message is sent.
 - What to say while waiting: the fix is written from the log lines alone, and the review of the pull request is
   part of the product. In one of our earlier runs the agent hid a crash instead of fixing its cause.
+
+## Live mode
+
+`DEMO_LIVE=1 DEMO_AUTO=1 bash demo/run.sh` stays up until Ctrl-C. Logs keep flowing; tick **Live** on the site's Search
+tab to watch them. Enter deploys a bad change (`2` then Enter for the other one), and a fix merged to `main` is deployed
+by itself within a few seconds. Add `DEMO_REHEARSE=1 DEMO_NO_SLACK=1` to practise without a model or Slack.
