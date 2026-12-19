@@ -82,7 +82,18 @@ try:
 
     s = {"service": "acme-api", "pattern": "db timeout after <*> ms", "count": 12, "status": "pr opened", "pr": "https://github.com/example/shop/pull/3"}
     url, body = m.alert({"name": "acme", "webhook": "https://hooks.slack.com/services/T0/B0/xyz"}, "outcome", "abc123", s)
-    check("Slack gets only a text message", url.endswith("/xyz") and list(body) == ["text"] and "db timeout" in body["text"] and "pull/3" in body["text"], body)
+    blocks = json.dumps(body.get("blocks"))
+    check("Slack gets a headline, the error with its marks escaped, and a link to the pull request", url.endswith("/xyz") and sorted(body) == ["blocks", "text"]
+          and "db timeout" in body["text"] and "Fix ready for acme-api" in blocks and "db timeout after &lt;*&gt; ms" in blocks
+          and "<https://github.com/example/shop/pull/3|*Review the pull request*>" in blocks and "Seen 12 times" in blocks, body)
+    line = {"service": "shop", "pattern": "<*>-<*>-<*> <*>,<*> ERROR GET /readme failed: TypeError <b> & co", "count": 19, "status": "agent running"}
+    opened = json.dumps(m.slack_blocks("opened", "abc123", line))
+    check("Slack: the masked timestamp and level are dropped from the error line, the rest is kept and escaped",
+          "```GET /readme failed: TypeError &lt;b&gt; &amp; co```" in opened and "New error in shop" in opened and "Looking for the cause" in opened, opened)
+    diag = json.dumps(m.slack_blocks("outcome", "abc123", {**line, "status": "agent ok", "solution": "worked on it\n## Summary\nThe **disk** on db-1 is full."}))
+    quiet = json.dumps(m.slack_blocks("opened", "abc123", {"service": "shop", "pattern": "no log lines for 10 minutes", "count": 0, "status": "reported"}))
+    check("Slack: an outcome without a pull request shows the agent's summary; a quiet service has its own headline",
+          "No fix for shop" in diag and "The *disk* on db-1 is full." in diag and "worked on it" not in diag and "shop went quiet" in quiet and "Seen" not in quiet, diag + quiet)
     url, body = m.alert({"name": "acme", "webhook": "https://events.pagerduty.com/v2/enqueue?routing_key=R0UT1NGKEY"}, "outcome", "abc123", s)
     check("PagerDuty gets an Events API v2 trigger; the key is in the body, not the address",
           url == "https://events.pagerduty.com/v2/enqueue" and body["routing_key"] == "R0UT1NGKEY" and body["event_action"] == "trigger" and body["dedup_key"] == "fastlog-abc123"

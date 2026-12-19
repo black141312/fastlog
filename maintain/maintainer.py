@@ -44,7 +44,7 @@ MAINTAIN_4XX_MIN               a kind of 4xx answer (404, 401, ...) seen this of
 MAINTAIN_SILENCE               minutes without any log line from a service that logged at least MAINTAIN_SILENCE_LINES
                                (20) lines in the same span before: an alert, no agent (default 10; 0 = off)
 """
-import base64, hashlib, ipaddress, json, os, shlex, socket, subprocess, sys, time, urllib.parse, urllib.request
+import base64, hashlib, ipaddress, json, os, re, shlex, socket, subprocess, sys, time, urllib.parse, urllib.request
 
 E = os.environ.get
 URL, TOKEN, SERVICE = os.environ["FASTLOGS_URL"].rstrip("/"), E("FASTLOGS_TOKEN", ""), E("MAINTAIN_SERVICE", "")
@@ -87,13 +87,36 @@ def public(url):
         return False
 
 
+def slack_blocks(event, iid, s):
+    """The incident as Slack blocks: a headline, the error, the agent's summary, the pull request link."""
+    esc = lambda t: str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    section = lambda t: {"type": "section", "text": {"type": "mrkdwn", "text": t[:2900]}}
+    # the masked timestamp and level at the start of a log line say nothing: "<*>-<*>-<*> <*>,<*> ERROR GET /x failed" -> "GET /x failed"
+    what = re.sub(r"^(?:<\*>[\s\-:.,T/]*)+(?:(?:ERROR|FATAL|CRITICAL|WARN(?:ING)?|INFO)\s+)?", "", s["pattern"]) or s["pattern"]
+    svc, status = s["service"] or "service", s["status"]
+    if event == "opened" and not s.get("count"):
+        head, note = f":mute: {svc} went quiet", "Nothing in the logs to fix from, so no fix is attempted."
+    elif event == "opened":
+        head, note = f":red_circle: New error in {svc}", ":mag: Looking for the cause now." if status == "agent running" else "Reported only: no fix is attempted for this service."
+    elif s.get("pr"):
+        head, note = f":white_check_mark: Fix ready for {svc}", f":point_right: <{s['pr']}|*Review the pull request*>" + ("  ·  merges once its checks pass" if "merges" in status else "")
+    else:
+        head, note = f":warning: No fix for {svc}", "Finished without a pull request." if status == "agent ok" else f"Outcome: {esc(status)}"
+    blocks = [{"type": "header", "text": {"type": "plain_text", "text": head[:150], "emoji": True}}, section(f"```{esc(what)[:2500]}```")]
+    summary = s.get("solution", "").split("## Summary")[-1].strip() if event == "outcome" else ""
+    if summary:
+        blocks.append(section(re.sub(r"\*\*(.+?)\*\*", r"*\1*", esc(summary[:1500]))))  # the agent writes **bold**, Slack reads *bold*
+    seen = f"Seen {s['count']} times  ·  " if s.get("count") else ""
+    return blocks + [section(note), {"type": "context", "elements": [{"type": "mrkdwn", "text": f"{seen}incident `{iid}`  ·  fastlog"}]}]
+
+
 def alert(c, event, iid, s):
     """(URL, JSON body) of the alert for this webhook: Slack's format, PagerDuty's, or ours."""
     hook = urllib.parse.urlsplit(c["webhook"])
     text = f"[{event}] incident {iid} in {s['service'] or 'service'}: {s['pattern']} - {s['status']}" + (f" - {s['pr']}" if s.get("pr") else "")
     details = {"event": event, "client": c.get("name", ""), "incident": iid, **{k: s.get(k, "") for k in ("service", "pattern", "count", "status", "pr", "solution")}}
     if hook.hostname == "hooks.slack.com":
-        return c["webhook"], {"text": text}  # a Slack incoming webhook takes the message as "text"
+        return c["webhook"], {"text": text, "blocks": slack_blocks(event, iid, s)}  # "text" is what the notification shows
     if hook.hostname == "events.pagerduty.com":
         # Events API v2. The same dedup_key on "opened" and "outcome": one PagerDuty alert per incident, the outcome is added to it.
         # ponytail: never resolved from here; a pull request being open is not the service being healthy again.
