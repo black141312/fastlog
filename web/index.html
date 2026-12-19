@@ -143,7 +143,7 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
   </aside>
   <main class="card">
     <div class="tabs" role="tablist">
-      <button id="tabSearch" role="tab">Search</button><button id="tabQuery" role="tab" class="on">Query</button><button id="tabAlerts" role="tab">Alerts</button><button id="tabAudit" role="tab">Audit</button>
+      <button id="tabSearch" role="tab">Search</button><button id="tabQuery" role="tab" class="on">Query</button><button id="tabAlerts" role="tab">Alerts</button><button id="tabAudit" role="tab">Audit</button><button id="tabCosts" role="tab">Costs</button>
     </div>
     <div class="bar" id="rangeBar">
       <div class="seg" id="presets"></div>
@@ -197,6 +197,18 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
     <div id="auditView" hidden>
       <div class="note" id="auditNote" style="margin-bottom:8px"></div>
       <div class="tablewrap" style="max-height:640px"><table id="auditTable"></table></div>
+    </div>
+    <div id="costsView" hidden>
+      <div class="bar" style="margin:0 0 4px"><label class="note">Month (UTC) <input type="month" id="cMonth"></label><span class="note" id="cNote"></span></div>
+      <div class="stats" id="cTotals"></div>
+      <div class="err" id="cErr"></div>
+      <h2 style="margin-top:16px">Per day</h2>
+      <div id="cDays" style="display:flex;align-items:flex-end;gap:3px;height:110px;border-bottom:1px solid var(--border)"></div>
+      <div class="legend" id="cLegend"></div>
+      <h2 style="margin-top:16px">By team</h2>
+      <div class="tablewrap" style="max-height:none"><table id="cTeams"></table></div>
+      <h2 style="margin-top:16px">Fix attempts by the coding agent</h2>
+      <div class="tablewrap"><table id="cRuns"></table></div>
     </div>
     <div id="queryView">
     <div class="bar ask">
@@ -382,11 +394,42 @@ const go = () => mode === 'search' ? doSearch() : run();
 const LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR'], LVC = { DEBUG: 'var(--lv-debug)', INFO: 'var(--lv-info)', WARN: 'var(--lv-warn)', ERROR: 'var(--lv-error)' };
 const isoUtc = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
 function setMode(m) {
-  mode = m; $('searchView').hidden = m !== 'search'; $('queryView').hidden = m !== 'query'; $('alertsView').hidden = m !== 'alerts'; $('auditView').hidden = m !== 'audit';
-  for (const [id, k] of [['tabSearch', 'search'], ['tabQuery', 'query'], ['tabAlerts', 'alerts'], ['tabAudit', 'audit']]) $(id).classList.toggle('on', m === k);
-  document.querySelectorAll('.qonly').forEach(e => e.hidden = m !== 'query'); $('rangeBar').hidden = m === 'alerts' || m === 'audit';
+  mode = m; $('searchView').hidden = m !== 'search'; $('queryView').hidden = m !== 'query'; $('alertsView').hidden = m !== 'alerts'; $('auditView').hidden = m !== 'audit'; $('costsView').hidden = m !== 'costs';
+  for (const [id, k] of [['tabSearch', 'search'], ['tabQuery', 'query'], ['tabAlerts', 'alerts'], ['tabAudit', 'audit'], ['tabCosts', 'costs']]) $(id).classList.toggle('on', m === k);
+  document.querySelectorAll('.qonly').forEach(e => e.hidden = m !== 'query'); $('rangeBar').hidden = m === 'alerts' || m === 'audit' || m === 'costs';
   clearInterval(setMode.timer); if (m === 'alerts') { loadAlerts(); setMode.timer = setInterval(loadAlerts, 5000); } if (m === 'audit') loadAudit();
+  if (m === 'costs') loadCosts();
 }
+// ---------------------------------------------------------------- Costs: what the month cost, by team and by day
+const usd = x => x > 0 && x < 0.005 ? '<$0.01' : (x < 0 ? '−$' : '$') + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+async function loadCosts() {
+  $('cErr').textContent = '';
+  if (!$('cMonth').value) $('cMonth').value = new Date().toISOString().slice(0, 7);
+  try {
+    const d = await api('/api/costs?month=' + encodeURIComponent($('cMonth').value)), t = d.totals, o = d.ours, r = d.rates;
+    const tile = (v, label, title) => `<span${title ? ` title="${esc(title)}"` : ''}><b>${usd(v)}</b>${esc(label)}</span>`;
+    $('cTotals').innerHTML = tile(t.total, 'total for ' + d.month) + tile(t.logs, 'logs') + tile(t.ai, 'AI fixes') + (t.platform != null ? tile(t.platform, 'monthly fee') : '') +
+      (o ? tile(o.cost, `our cost (servers ${usd(o.hosting)} + AI ${usd(o.ai)})`, 'Shown to full-access tokens only') + tile(o.margin, 'margin', 'Shown to full-access tokens only') : '');
+    $('cNote').textContent = `Rates: ${usd(r.per_gb)} per GB of logs · AI fixes at cost${r.ai_markup_pct ? ' + ' + r.ai_markup_pct + '%' : ''}` +
+      (r.ai_cap ? ` · fixes pause for a team at ${usd(r.ai_cap)} of AI a month` : '');
+    const max = Math.max(...d.days.map(x => x.log_charge + x.ai_charge), 0), byBytes = !max, top = byBytes ? Math.max(...d.days.map(x => x.log_bytes), 1) : max;
+    // one bar per day: logs below, AI fixes on top. With no prices set the bars show log volume instead.
+    $('cDays').innerHTML = d.days.map(x => { const a = byBytes ? x.log_bytes : x.log_charge, b = byBytes ? 0 : x.ai_charge;
+      return `<div title="${esc(x.day)} · logs ${fmtBytes(x.log_bytes)} ${usd(x.log_charge)} · AI fixes ${usd(x.ai_charge)}" style="flex:1;max-width:40px;display:flex;flex-direction:column;justify-content:flex-end;height:100%">` +
+        `<div style="height:${(100 * b / top).toFixed(1)}%;background:var(--lv-warn)"></div><div style="height:${(100 * a / top).toFixed(1)}%;background:var(--lv-info)"></div></div>`; }).join('') ||
+      '<span class="note" style="align-self:center">Nothing logged this month.</span>';
+    $('cLegend').innerHTML = `<span><i style="background:var(--lv-info)"></i>logs${byBytes ? ' (volume: no prices are set)' : ''}</span><span><i style="background:var(--lv-warn)"></i>AI fixes</span>` +
+      (d.days.length ? `<span class="note" style="margin:0">${esc(d.days[0].day)} to ${esc(d.days[d.days.length - 1].day)}</span>` : '');
+    $('cTeams').innerHTML = '<thead><tr><th>Team</th><th>Services starting with</th><th class="n">Log lines</th><th class="n">Log volume</th><th class="n">Logs</th><th class="n">Fix attempts</th><th class="n">AI fixes</th><th class="n">Total</th></tr></thead><tbody>' +
+      (d.teams.map(x => `<tr><td>${esc(x.team)}${x.ai_paused ? ' <span class="badge error" title="This team\'s AI budget for the month is used up: new errors are reported, not fixed">AI budget used up</span>' : ''}</td><td>${esc(x.prefix)}</td>` +
+        `<td class="n">${x.log_lines.toLocaleString()}</td><td class="n">${fmtBytes(x.log_bytes)}</td><td class="n">${usd(x.log_charge)}</td><td class="n">${x.fix_runs}</td><td class="n">${usd(x.ai_charge)}</td><td class="n"><b>${usd(x.total)}</b></td></tr>`).join('') ||
+        '<tr><td colspan="8" class="note">No teams and no logs this month.</td></tr>') + '</tbody>';
+    $('cRuns').innerHTML = '<thead><tr><th>Time (UTC)</th><th>Team</th><th>Service</th><th>Incident</th><th>Outcome</th><th class="n">Tokens in</th><th class="n">Tokens out</th><th class="n">Charge</th></tr></thead><tbody>' +
+      (d.runs.map(x => `<tr><td>${esc(x.ts)}</td><td>${esc(x.team)}</td><td>${esc(x.service)}</td><td>${esc(x.incident)}</td><td class="wrap">${esc(x.outcome)}</td><td class="n">${fmtN(x.input_tokens)}</td><td class="n">${fmtN(x.output_tokens)}</td><td class="n">${usd(x.charge)}</td></tr>`).join('') ||
+        '<tr><td colspan="8" class="note">No fix attempts this month. Every attempt is listed here, also one that found no fix or was declined.</td></tr>') + '</tbody>';
+  } catch (e) { $('cErr').textContent = e.message; }
+}
+$('cMonth').onchange = loadCosts;
 // ---------------------------------------------------------------- Alerts + audit
 const STATE = { firing: ['●', 'FIRING', 'var(--lv-error)'], ok: ['✓', 'OK', 'var(--s6)'], error: ['!', 'ERROR', 'var(--lv-warn)'], pending: ['…', 'PENDING', 'var(--text2)'] };
 const badge = st => { const [i, l, c] = STATE[st] || STATE.pending; return `<span class="badge ${esc(st)}"><span style="color:${c}">${i}</span>${l}</span>`; };
@@ -548,6 +591,7 @@ $('tabSearch').onclick = () => { setMode('search'); if (!sRows.length) $('qBtn')
 $('tabQuery').onclick = () => { setMode('query'); if (!$('stats').innerHTML) run(); };
 $('tabAlerts').onclick = () => setMode('alerts');
 $('tabAudit').onclick = () => setMode('audit');
+$('tabCosts').onclick = () => setMode('costs');
 $('mkAlert').onclick = () => { $('aQuery').value = $('sql').value.replace(/\s+/g, ' ').trim(); if ($('viewName').value) $('aName').value = $('viewName').value; setMode('alerts'); $('aName').focus(); };
 
 PRESETS.forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { setRange('now-' + p, 'now'); go(); }; $('presets').appendChild(b); });

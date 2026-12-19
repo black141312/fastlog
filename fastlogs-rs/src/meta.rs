@@ -40,6 +40,9 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS clients (
         name TEXT PRIMARY KEY, secret TEXT NOT NULL, prefix TEXT NOT NULL, repo TEXT NOT NULL DEFAULT '',
         webhook TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, automerge INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS fix_runs (
+        incident TEXT PRIMARY KEY, ts TEXT NOT NULL, service TEXT NOT NULL, usd REAL NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, outcome TEXT NOT NULL DEFAULT '');
 ";
 
 fn now() -> String {
@@ -350,6 +353,21 @@ impl Meta {
         })
     }
 
+    // ------------------------------------------------------------ what each fix attempt cost
+    /// One row per incident handed to the coding agent; sent again when its outcome changes (merged, declined, resolved).
+    pub fn save_fix_run(&self, incident: &str, ts: &str, service: &str, usd: f64, input_tokens: i64, output_tokens: i64, outcome: &str) -> Res<()> {
+        self.with(|db| db.execute("INSERT OR REPLACE INTO fix_runs (incident, ts, service, usd, input_tokens, output_tokens, outcome) VALUES (?,?,?,?,?,?,?)",
+            params![incident, ts, service, usd, input_tokens, output_tokens, outcome]))?;
+        Ok(())
+    }
+
+    /// The fix attempts of one month ("2026-12") for services starting with `prefix`, newest first.
+    pub fn fix_runs(&self, month: &str, prefix: &str) -> Res<Vec<Map<String, Value>>> {
+        select(&self.db.lock().unwrap_or_else(|p| p.into_inner()),
+            "SELECT incident, ts, service, usd, input_tokens, output_tokens, outcome FROM fix_runs WHERE substr(ts, 1, 7) = ? AND substr(service, 1, length(?)) = ? ORDER BY ts DESC",
+            &[&month, &prefix, &prefix])
+    }
+
     // ------------------------------------------------------------ audit log
     #[allow(clippy::too_many_arguments)]
     pub fn audit(&self, who: &str, channel: &str, action: &str, detail: &str, rows: Option<i64>, ms: f64, ok: bool) -> Res<()> {
@@ -379,6 +397,14 @@ mod tests {
         assert!(m.list_views().unwrap().is_empty() && m.list_alerts().unwrap().is_empty() && m.due().unwrap().is_empty());
         assert_eq!(m.get_view("it's").unwrap_err().0, "no saved view named \"it's\"");
         assert!(!m.delete_alert("nope").unwrap());
+        m.save_fix_run("a1", "2026-12-03 10:00:00", "pay-api", 0.5, 10, 20, "agent running").unwrap();
+        m.save_fix_run("a1", "2026-12-03 10:00:00", "pay-api", 0.75, 10, 20, "merged").unwrap(); // the same incident again replaces it
+        m.save_fix_run("b2", "2026-11-30 23:59:59", "pay-api", 9.0, 0, 0, "").unwrap();
+        m.save_fix_run("c3", "2026-12-04 10:00:00", "ops_api", 1.0, 0, 0, "").unwrap();
+        let runs = m.fix_runs("2026-12", "pay-").unwrap();
+        assert_eq!((runs.len(), &runs[0]["usd"], &runs[0]["outcome"]), (1, &json!(0.75), &json!("merged")));
+        assert_eq!(m.fix_runs("2026-12", "").unwrap().len(), 2);
+        assert!(m.fix_runs("2026-12", "ops-").unwrap().is_empty()); // `_` in a prefix is not a wildcard
         std::fs::remove_dir_all(dir).unwrap();
         assert!(holds(">=", 3.0, 3.0) && !holds(">", 3.0, 3.0) && holds("!=", 1.0, 2.0) && holds("==", 2.0, 2.0));
         assert_eq!(py_list(&[&json!("a\"é"), &json!(5000), &Value::Null, &json!(3.0), &json!([1])]), "[\"a\\\"\\u00e9\", 5000, 3.0]");
