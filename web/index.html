@@ -123,6 +123,15 @@ details pre { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; col
 </style>
 </head>
 <body>
+<dialog id="tokDlg" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:20px;width:340px;max-width:90vw">
+  <form method="dialog">
+    <h3 style="margin:0 0 6px">Sign in to fastlogs</h3>
+    <label class="note" for="tokIn">Access token</label>
+    <input id="tokIn" type="password" autocomplete="current-password" required style="width:100%;box-sizing:border-box;margin:6px 0 4px">
+    <div class="note" id="tokBad" style="color:#e5484d" hidden>That token was not accepted.</div>
+    <div style="text-align:right;margin-top:10px"><button class="primary">Sign in</button></div>
+  </form>
+</dialog>
 <header>
   <h1>fastlogs</h1>
   <span class="meta" id="meta">loading…</span>
@@ -230,14 +239,17 @@ let activeView = null;
 
 let authToken = ''; try { authToken = sessionStorage.getItem('fastlogs.token') || ''; } catch {}
 async function api(path, opts, retried) {
-  const headers = { 'content-type': 'application/json' }; if (authToken) headers.authorization = 'Bearer ' + authToken;
+  const used = authToken, headers = { 'content-type': 'application/json' }; if (authToken) headers.authorization = 'Bearer ' + authToken;
   const r = await fetch(path, { method: opts ? opts.method || 'POST' : 'GET', headers, body: opts && opts.body ? JSON.stringify(opts.body) : undefined });
   if (r.status === 401 && !retried) {      // server has access tokens switched on: ask once, keep for this browser tab
-    if (!api.asking) api.asking = Promise.resolve().then(() => { authToken = (prompt('This fastlogs server needs an access token:') || '').trim();
-      try { sessionStorage.setItem('fastlogs.token', authToken); } catch {} });
+    if (!api.asking) api.asking = new Promise(done => { const d = $('tokDlg'); $('tokIn').value = ''; d.showModal();
+      d.addEventListener('close', () => { authToken = $('tokIn').value.trim(); try { sessionStorage.setItem('fastlogs.token', authToken); } catch {} done(); }, { once: true }); });
     await api.asking; if (!authToken) { api.asking = null; throw new Error('access token required'); }
     return api(path, opts, true);
   }
+  if (r.status === 401) {   // the token was refused: ask again (once, however many requests were waiting on it)
+    if (used === authToken) { api.asking = null; authToken = ''; $('tokBad').hidden = false; }
+    return api(path, opts); }
   const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j;
 }
 

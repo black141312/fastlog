@@ -105,7 +105,7 @@ FASTLOGS_SERVICE=$SVCNAME FASTLOGS_LOG_FILES="$T/logs/*.log" VECTOR_DATA_DIR=$T/
 PIDS="$PIDS $!"
 svc() { # (re)start the service on what is checked out
   [ -n "$SVC" ] && kill $SVC && sleep 0.5
-  (cd "$REPO" && LOG_FILE=$T/logs/$SVCNAME.log PORT=8790 exec python3 service.py 2>> $T/logs/$SVCNAME.log) &
+  (cd "$REPO" && LOG_FILE=$T/logs/$SVCNAME.log PORT=8790 exec python3 service.py 2>> $T/service.err) &   # crash printouts stay out of the shipped log: the service logs one ERROR line itself
   SVC=$!
   sleep 1
 }
