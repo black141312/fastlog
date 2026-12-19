@@ -22,7 +22,7 @@ for name, code in {"git.py": "import os, sys\nopen(os.path.join(os.path.dirname(
 ENV = {**os.environ, "FASTLOGS_PORT": str(PORT), "FASTLOGS_DATA": f"{TMP}/meta", "FASTLOGS_ALERTS": "0", "FASTLOGS_TOKENS": f"admin:{ADMIN}",
        "FASTLOGS_SIGNUP_CODE": CODE, "FASTLOGS_URL": BASE, "FASTLOGS_TOKEN": ADMIN, "MAINTAIN_CLIENTS": "server", "MAINTAIN_DIR": f"{TMP}/inc",
        "MAINTAIN_MAX_PER_HOUR": "10", "MAINTAIN_AGENT": f"{sys.executable} {TMP}/agent.py", "MAINTAIN_GIT": f"{sys.executable} {TMP}/git.py",
-       "MAINTAIN_GH": f"{sys.executable} {TMP}/gh.py"}
+       "MAINTAIN_GH": f"{sys.executable} {TMP}/gh.py", "FASTLOGS_SLACK_FORWARD": "http://127.0.0.1:8791/"}
 NOW = int(time.time() * 1000)
 RANGE = {"from": NOW - 3_600_000, "to": NOW + 600_000}
 failed = 0
@@ -170,6 +170,31 @@ try:
     srv = start()
     check("after a restart: rotated token works, old and removed ones do not",
           [api("/api/schema", token=x)[0] for x in (new, T1, T3)] == [200, 401, 401])
+    # Slack's button clicks: passed on to the maintainer's listener without a token, body and signature untouched
+    import http.server, threading
+    got = []
+
+    class Listener(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["content-length"]))
+            got.append((body, self.headers.get("x-slack-signature"), self.headers.get("x-slack-request-timestamp")))
+            self.send_response(401 if body == b"bad" else 200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", 8791), Listener).serve_forever, daemon=True).start()
+
+    def slack_post(body):
+        try:
+            return urllib.request.urlopen(urllib.request.Request(BASE + "/api/slack/actions", body, {"x-slack-signature": "v0=abc", "x-slack-request-timestamp": "123",
+                                                                                                     "content-type": "application/x-www-form-urlencoded"}), timeout=10).status
+        except urllib.error.HTTPError as e:
+            return e.code
+    check("slack clicks reach the maintainer's listener without a token, with body and signature unchanged; its refusal comes back as 401",
+          slack_post(b"payload=%7B%7D") == 200 and got[0] == (b"payload=%7B%7D", "v0=abc", "123") and slack_post(b"bad") == 401, got)
 finally:
     srv.terminate()
     srv.wait()

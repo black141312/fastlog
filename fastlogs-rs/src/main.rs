@@ -224,7 +224,7 @@ async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
     let tokens = a.tokens.read().unwrap_or_else(|p| p.into_inner()).clone(); // ponytail: copied per request; share an Arc if the list gets long
     // With sign-up on, tokens are required even before the first client exists. /api/signup has its own code.
     let on = !tokens.is_empty() || !a.signup_code.is_empty();
-    if on && req.uri().path() != "/api/signup" && (req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/mcp")) {
+    if on && req.uri().path() != "/api/signup" && req.uri().path() != "/api/slack/actions" && (req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/mcp")) {
         let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
         let given = hash(given.strip_prefix("Bearer ").unwrap_or(given).trim());
         // every token is checked, so timing does not reveal which name matched
@@ -252,6 +252,26 @@ async fn auth(State(a): St, mut req: Request, next: Next) -> Response {
     }
     req.extensions_mut().insert(Who(who)); // the audit log records this name
     engine::SCOPE.scope(scope, next.run(req)).await
+}
+
+/// Slack sends button clicks here. They go on unchanged to the maintainer (FASTLOGS_SLACK_FORWARD), which checks
+/// Slack's signature and acts on them; this server only gives it the one public address. No token: Slack has none.
+async fn slack_actions(State(a): St, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> StatusCode {
+    let to = env("FASTLOGS_SLACK_FORWARD", "");
+    if to.is_empty() || body.len() > 1 << 20 {
+        return StatusCode::NOT_FOUND;
+    }
+    let mut req = a.http.post(&to).timeout(std::time::Duration::from_secs(3)).body(body);
+    for k in ["x-slack-signature", "x-slack-request-timestamp", "content-type"] {
+        if let Some(v) = headers.get(k) {
+            req = req.header(k, v.as_bytes());
+        }
+    }
+    match req.send().await {
+        Ok(r) if r.status().is_success() => StatusCode::OK,
+        Ok(r) if r.status().as_u16() == 401 => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::BAD_GATEWAY,
+    }
 }
 
 fn prefix_ok(p: &str) -> bool {
@@ -451,6 +471,7 @@ async fn main() {
         .route("/api/clients/{name}", axum::routing::delete(api_client_delete))
         .route("/api/rotate", post(api_rotate))
         .route("/api/repos", post(api_repos))
+        .route("/api/slack/actions", post(slack_actions))
         .route("/mcp", post(mcp::handle))
         .route("/api/ask", post(api_ask))
         .route("/api/query", post(api_query))
