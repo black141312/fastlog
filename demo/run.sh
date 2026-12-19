@@ -37,7 +37,7 @@ if [ -n "$DEMO_REHEARSE" ]; then
     $G init -q --bare "../$(basename "$REPO")-origin.git" && $G remote add origin "../$(basename "$REPO")-origin.git" && $G push -q -u origin main || exit 1
   PUSH_GIT="git.exe" GH="python3 $T/gh.py"
 else
-  [ -d "$REPO" ] || (cd "$HOME_DIR" && gh.exe repo clone "$GITHUB" "$(basename "$REPO")") || exit 1
+  [ -d "$REPO" ] || (cd "$HOME_DIR" && gh.exe repo clone "$GITHUB" "$(basename "$REPO")" -- -c core.autocrlf=false) || exit 1
   cd "$REPO" && $G fetch -q --tags origin && $G rev-parse -q --verify demo-base > /dev/null || { echo "the demo repo has no demo-base tag: see demo/README.md"; exit 1; }
   for pr in $(gh.exe pr list --repo "$GITHUB" --state open --json number --jq '.[].number' | tr -d '\r'); do gh.exe pr close "$pr" --repo "$GITHUB" --delete-branch > /dev/null; done
   $G checkout -q main && $G reset -q --hard demo-base && $G clean -fdq && $G push -q -f origin main || exit 1
